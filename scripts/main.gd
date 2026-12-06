@@ -12,6 +12,8 @@ extends Node
 const DefenseEngineScript := preload("res://scripts/defense_engine.gd")
 const AegisRenderer3DScript := preload("res://scripts/aegis_renderer_3d.gd")
 const AudioSynthScript := preload("res://scripts/audio_synth.gd")
+const AccountManagerScript := preload("res://scripts/account_manager.gd")
+const AccountModalScript := preload("res://scripts/account_modal.gd")
 
 const QUALITY_NAMES: Array[String] = ["Low", "Med", "High"]
 const CATEGORY_IDS: Array[String] = ["offense", "defense", "utility", "workshop"]
@@ -28,6 +30,7 @@ const STATE_GAMEOVER := 2
 var engine: DefenseEngineScript
 var renderer_3d: AegisRenderer3DScript
 var audio_synth: AudioSynthScript
+var account_manager: AccountManagerScript
 
 # Game & HUD State
 var _state: int = STATE_TITLE
@@ -58,6 +61,7 @@ var _overlay_2d: CombatOverlay2D
 # Title Overlay
 var _title_root: Control
 var _btn_play: Button
+var _btn_title_account: AccountModalScript.AccountAvatarPill
 var _btn_title_sound: Button
 var _title_sound_icon: VectorIcon
 var _btn_title_settings: Button
@@ -89,14 +93,17 @@ var _card_scroll: ScrollContainer
 var _card_hbox: HBoxContainer
 var _upgrade_cards: Array[Dictionary] = []
 
-# Modals (Settings/Pause, Workshop Meta, GameOver, Offline Earnings)
+# Modals (Settings/Pause, Workshop Meta, GameOver, Offline Earnings, Account)
 var _modal_backdrop: ColorRect
 var _settings_modal: PanelContainer
+var _btn_set_account: Button
 var _btn_set_sfx: Button
 var _btn_set_quality: Button
 var _btn_set_oled: Button
 var _btn_set_perf: Button
 var _btn_set_offline: Button
+
+var _account_modal: AccountModalScript
 
 var _workshop_modal: PanelContainer
 var _lbl_ws_coins: Label
@@ -808,6 +815,17 @@ func _ready() -> void:
 	renderer_3d.set_oled_dimmer(engine.pref_oled_dimmer)
 	audio_synth.set_muted(engine.pref_muted)
 
+	account_manager = AccountManagerScript.new()
+	account_manager.setup(
+		"aegiscore-godot3d",
+		Callable(self, "_account_read_local"),
+		Callable(self, "_account_write_local"),
+		Callable(self, "_account_summarize"),
+		Callable(self, "_account_merge"),
+		Callable(self, "_account_sanitize")
+	)
+	account_manager.attach_http_host(self)
+
 	_build_hud()
 	_apply_safe_area_insets()
 	var vp := get_viewport()
@@ -823,6 +841,11 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	if engine != null:
 		engine.save_persistent()
+	if account_manager != null:
+		if account_manager.is_signed_in():
+			account_manager.sync_now()
+		account_manager.dispose()
+		account_manager = null
 	_upgrade_cards.clear()
 	_ws_modal_rows.clear()
 	_tab_buttons.clear()
@@ -838,6 +861,8 @@ func _notification(what: int) -> void:
 		return
 	if what == NOTIFICATION_APPLICATION_PAUSED or what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_WM_CLOSE_REQUEST:
 		engine.save_persistent()
+		if account_manager != null and account_manager.is_signed_in():
+			account_manager.sync_now()
 
 
 func _process(delta: float) -> void:
@@ -905,6 +930,8 @@ func _process(delta: float) -> void:
 		if _autosave_accum >= AUTOSAVE_INTERVAL_SEC:
 			_autosave_accum = 0.0
 			engine.save_persistent()
+			if account_manager != null and account_manager.is_signed_in():
+				account_manager.sync_now()
 
 	# Smooth frame time EMA & update HUD at ~10 Hz
 	_ema_frame_ms = lerpf(_ema_frame_ms, delta * 1000.0, 0.14)
@@ -994,6 +1021,8 @@ func open_workshop_modal() -> void:
 		return
 	_settings_modal.visible = false
 	_offline_panel.visible = false
+	if _account_modal != null:
+		_account_modal.visible = false
 	_rebuild_workshop_modal_rows()
 	_workshop_modal.visible = true
 	_modal_backdrop.visible = true
@@ -1010,6 +1039,8 @@ func close_workshop_modal() -> void:
 func open_settings_modal() -> void:
 	_workshop_modal.visible = false
 	_offline_panel.visible = false
+	if _account_modal != null:
+		_account_modal.visible = false
 	_settings_modal.visible = true
 	_modal_backdrop.visible = true
 	if _state == STATE_PLAYING:
@@ -1019,6 +1050,26 @@ func open_settings_modal() -> void:
 
 func close_settings_modal() -> void:
 	_settings_modal.visible = false
+	_update_modal_backdrop_and_pause()
+	_refresh_hud()
+
+
+func open_account_modal() -> void:
+	if _account_modal == null:
+		return
+	_settings_modal.visible = false
+	_workshop_modal.visible = false
+	_offline_panel.visible = false
+	_account_modal.open_modal()
+	_modal_backdrop.visible = true
+	if _state == STATE_PLAYING:
+		engine.paused = true
+	_refresh_hud()
+
+
+func close_account_modal() -> void:
+	if _account_modal != null:
+		_account_modal.visible = false
 	_update_modal_backdrop_and_pause()
 	_refresh_hud()
 
@@ -1033,6 +1084,8 @@ func get_button_screen_center(kind: String, index: int = 0) -> Vector2:
 			return _rect_center(_btn_workshop)
 		"settings":
 			return _rect_center(_btn_settings if _state != STATE_TITLE else _btn_title_settings)
+		"account":
+			return _rect_center(_btn_title_account if _state == STATE_TITLE else _btn_set_account)
 		"sound":
 			return _rect_center(_btn_title_sound)
 		"tab":
@@ -1145,6 +1198,7 @@ func _is_any_modal_open() -> bool:
 		or (_workshop_modal != null and _workshop_modal.visible)
 		or (_offline_panel != null and _offline_panel.visible)
 		or (_gameover_panel != null and _gameover_panel.visible)
+		or (_account_modal != null and _account_modal.visible)
 	)
 
 
@@ -1157,6 +1211,8 @@ func _close_all_modals() -> void:
 		_offline_panel.visible = false
 	if _gameover_panel != null:
 		_gameover_panel.visible = false
+	if _account_modal != null:
+		_account_modal.visible = false
 	if _modal_backdrop != null:
 		_modal_backdrop.visible = false
 
@@ -1360,6 +1416,7 @@ func _build_hud() -> void:
 	_build_workshop_modal(_ui_root)
 	_build_gameover_modal(_ui_root)
 	_build_offline_modal(_ui_root)
+	_build_account_modal(_ui_root)
 
 
 func _build_title_overlay(parent: Control) -> void:
@@ -1369,15 +1426,21 @@ func _build_title_overlay(parent: Control) -> void:
 	_title_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	parent.add_child(_title_root)
 
-	# Top-right >= 44x44 corner icon pills (Sound & Settings)
+	# Top-right >= 44x44 corner icon pills (Account, Sound & Settings)
 	var corner_row := HBoxContainer.new()
 	corner_row.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	corner_row.offset_left = -108
+	corner_row.offset_left = -160
 	corner_row.offset_right = -10
 	corner_row.offset_top = 12
 	corner_row.offset_bottom = 56
 	corner_row.add_theme_constant_override("separation", 8)
 	_title_root.add_child(corner_row)
+
+	_btn_title_account = AccountModalScript.AccountAvatarPill.new()
+	_btn_title_account.setup_pill("TitleAccountBtn", Vector2(44, 44))
+	_btn_title_account.pressed.connect(open_account_modal)
+	_btn_title_account.refresh_from_manager(account_manager)
+	corner_row.add_child(_btn_title_account)
 
 	_btn_title_sound = _make_icon_pill_button("TitleSoundBtn", Color(0.04, 0.11, 0.22, 0.80), Color(0.22, 0.86, 0.98, 0.65), Vector2(44, 44), 22)
 	_title_sound_icon = VectorIcon.new()
@@ -1645,8 +1708,8 @@ func _build_settings_modal(parent: Control) -> void:
 	_settings_modal.set_anchors_preset(Control.PRESET_CENTER)
 	_settings_modal.offset_left = -175
 	_settings_modal.offset_right = 175
-	_settings_modal.offset_top = -225
-	_settings_modal.offset_bottom = 225
+	_settings_modal.offset_top = -258
+	_settings_modal.offset_bottom = 258
 	_settings_modal.add_theme_stylebox_override("panel", _make_panel_style(Color(0.03, 0.06, 0.13, 0.97), Color(0.24, 0.84, 0.98, 0.80), 14, 14, 12, 2))
 	_settings_modal.visible = false
 	parent.add_child(_settings_modal)
@@ -1674,6 +1737,11 @@ func _build_settings_modal(parent: Control) -> void:
 	btn_resume.name = "ResumeBtn"
 	btn_resume.pressed.connect(close_settings_modal)
 	vbox.add_child(btn_resume)
+
+	_btn_set_account = _make_touch_button("ACCOUNT: Guest · Local Save", Color(0.10, 0.28, 0.52), Vector2(44, 48), 13, 10)
+	_btn_set_account.name = "AccountSettingsBtn"
+	_btn_set_account.pressed.connect(open_account_modal)
+	vbox.add_child(_btn_set_account)
 
 	_btn_set_sfx = _make_touch_button("SOUND: ON", Color(0.10, 0.32, 0.30), Vector2(0, 44), 13, 10)
 	_btn_set_sfx.pressed.connect(_on_mute_pressed)
@@ -1831,6 +1899,14 @@ func _build_offline_modal(parent: Control) -> void:
 	btn_cancel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	btn_cancel.pressed.connect(_on_offline_dismiss_pressed)
 	off_btns.add_child(btn_cancel)
+
+
+func _build_account_modal(parent: Control) -> void:
+	_account_modal = AccountModalScript.new()
+	parent.add_child(_account_modal)
+	_account_modal.setup_modal(account_manager)
+	_account_modal.closed.connect(close_account_modal)
+	_account_modal.account_changed.connect(_on_account_changed)
 
 
 # =============================================================================
@@ -2045,6 +2121,10 @@ func _refresh_hud() -> void:
 			_title_sound_icon.queue_redraw()
 
 	# Settings modal labels
+	if _btn_set_account != null and account_manager != null:
+		_btn_set_account.text = "ACCOUNT: %s" % account_manager.get_compact_status_text()
+	if _btn_title_account != null and account_manager != null:
+		_btn_title_account.refresh_from_manager(account_manager)
 	_btn_set_sfx.text = "SOUND: OFF" if audio_synth.muted else "SOUND: ON"
 	_btn_set_quality.text = "QUALITY: %s" % QUALITY_NAMES[renderer_3d.quality_preset]
 	_btn_set_oled.text = "OLED 15 FPS: %s" % ("ON" if renderer_3d.oled_dimmer else "OFF")
@@ -2083,6 +2163,9 @@ func _refresh_hud() -> void:
 	# Game Over trigger
 	if _state == STATE_PLAYING and engine.game_over:
 		_state = STATE_GAMEOVER
+		engine.save_persistent()
+		if account_manager != null and account_manager.is_signed_in():
+			account_manager.sync_now()
 		_lbl_gameover_stats.text = "W%d  (BEST W%d)\n%d KILLS   +%d" % [
 			engine.wave,
 			engine.best_wave,
@@ -2241,6 +2324,8 @@ func _try_buy_upgrade(uid: String, is_workshop: bool) -> bool:
 		ok = engine.buy_workshop_upgrade(uid)
 		if ok:
 			engine.save_persistent()
+			if account_manager != null and account_manager.is_signed_in():
+				account_manager.sync_now()
 	else:
 		ok = engine.buy_run_upgrade(uid)
 		if ok:
@@ -2275,9 +2360,130 @@ func _on_offline_apply_pressed() -> void:
 	if not _pending_offline_report.is_empty():
 		engine.apply_offline_report(_pending_offline_report, true)
 		_pending_offline_report.clear()
+		if account_manager != null and account_manager.is_signed_in():
+			account_manager.sync_now()
 	_offline_panel.visible = false
 	_update_modal_backdrop_and_pause()
 	_refresh_hud()
+
+
+func _on_account_changed() -> void:
+	if _btn_title_account != null and account_manager != null:
+		_btn_title_account.refresh_from_manager(account_manager)
+	_rebuild_upgrade_cards()
+	if _workshop_modal != null and _workshop_modal.visible:
+		_rebuild_workshop_modal_rows()
+	_refresh_hud()
+
+
+# =============================================================================
+# GAME ACCOUNT SAVE ADAPTER (Preserves user://aegiscore_save.json + Live Reload)
+# =============================================================================
+func _account_read_local() -> Dictionary:
+	if engine == null:
+		return {}
+	return {
+		"version": 1,
+		"workshop_coins": engine.workshop_coins,
+		"workshop_levels": engine.workshop_levels.duplicate(true),
+		"best_wave": engine.best_wave,
+		"total_kills": engine.total_kills,
+		"total_runs": engine.total_runs,
+		"pref_quality": engine.pref_quality,
+		"pref_oled_dimmer": engine.pref_oled_dimmer,
+		"pref_muted": engine.pref_muted,
+		"last_saved_unix": engine.last_saved_unix,
+	}
+
+
+func _account_write_local(data: Dictionary) -> void:
+	if engine == null:
+		return
+	var clean := _account_sanitize(data)
+	engine.workshop_coins = float(clean["workshop_coins"])
+	engine.best_wave = int(clean["best_wave"])
+	engine.total_kills = int(clean["total_kills"])
+	engine.total_runs = int(clean["total_runs"])
+	engine.pref_quality = int(clean["pref_quality"])
+	engine.pref_oled_dimmer = bool(clean["pref_oled_dimmer"])
+	engine.pref_muted = bool(clean["pref_muted"])
+	engine.last_saved_unix = int(clean["last_saved_unix"])
+	var wl: Dictionary = clean["workshop_levels"]
+	for def in DefenseEngineScript.UPGRADE_DEFS:
+		var uid: String = def["id"]
+		engine.workshop_levels[uid] = int(wl.get(uid, 0))
+	engine.recompute_stats()
+	engine.core_hp = minf(engine.stat_max_hp, maxf(engine.core_hp, engine.stat_max_hp))
+	if renderer_3d != null:
+		renderer_3d.set_quality(engine.pref_quality)
+		renderer_3d.set_oled_dimmer(engine.pref_oled_dimmer)
+	if audio_synth != null:
+		audio_synth.set_muted(engine.pref_muted)
+	engine.save_persistent()
+	_refresh_hud()
+
+
+func _account_sanitize(raw: Dictionary) -> Dictionary:
+	var wl_out: Dictionary = {}
+	var raw_wl: Variant = raw.get("workshop_levels", {})
+	for def in DefenseEngineScript.UPGRADE_DEFS:
+		var uid: String = def["id"]
+		var max_lv: int = int(def["max_lv"])
+		var lv := 0
+		if raw_wl is Dictionary:
+			lv = clampi(int((raw_wl as Dictionary).get(uid, 0)), 0, max_lv)
+		wl_out[uid] = lv
+	return {
+		"version": 1,
+		"workshop_coins": maxf(0.0, float(raw.get("workshop_coins", 0.0))),
+		"workshop_levels": wl_out,
+		"best_wave": maxi(1, int(raw.get("best_wave", 1))),
+		"total_kills": maxi(0, int(raw.get("total_kills", 0))),
+		"total_runs": maxi(0, int(raw.get("total_runs", 0))),
+		"pref_quality": clampi(int(raw.get("pref_quality", 1)), 0, 2),
+		"pref_oled_dimmer": bool(raw.get("pref_oled_dimmer", false)),
+		"pref_muted": bool(raw.get("pref_muted", false)),
+		"last_saved_unix": maxi(0, int(raw.get("last_saved_unix", 0))),
+	}
+
+
+func _account_summarize(data: Dictionary) -> Dictionary:
+	var best_w := maxi(1, int(data.get("best_wave", 1)))
+	var coins := maxf(0.0, float(data.get("workshop_coins", 0.0)))
+	var kills := maxi(0, int(data.get("total_kills", 0)))
+	var total_ws := 0
+	var wl: Variant = data.get("workshop_levels", {})
+	if wl is Dictionary:
+		for v in (wl as Dictionary).values():
+			total_ws += maxi(0, int(v))
+	var score := float(best_w) * 1000.0 + float(total_ws) * 120.0 + coins + float(kills) * 0.5
+	return {
+		"level_label": "W%d" % best_w,
+		"currency_label": "%d Coins" % int(floor(coins)),
+		"secondary_label": "%d Kills" % kills,
+		"progress_score": score,
+	}
+
+
+func _account_merge(local_save: Dictionary, remote_save: Dictionary) -> Dictionary:
+	var l := _account_sanitize(local_save)
+	var r := _account_sanitize(remote_save)
+	var merged_wl: Dictionary = {}
+	for def in DefenseEngineScript.UPGRADE_DEFS:
+		var uid: String = def["id"]
+		merged_wl[uid] = maxi(int(l["workshop_levels"].get(uid, 0)), int(r["workshop_levels"].get(uid, 0)))
+	return {
+		"version": 1,
+		"workshop_coins": maxf(float(l["workshop_coins"]), float(r["workshop_coins"])),
+		"workshop_levels": merged_wl,
+		"best_wave": maxi(int(l["best_wave"]), int(r["best_wave"])),
+		"total_kills": maxi(int(l["total_kills"]), int(r["total_kills"])),
+		"total_runs": maxi(int(l["total_runs"]), int(r["total_runs"])),
+		"pref_quality": int(l["pref_quality"]),
+		"pref_oled_dimmer": bool(l["pref_oled_dimmer"]),
+		"pref_muted": bool(l["pref_muted"]),
+		"last_saved_unix": maxi(int(l["last_saved_unix"]), int(r["last_saved_unix"])),
+	}
 
 
 func _on_offline_dismiss_pressed() -> void:
