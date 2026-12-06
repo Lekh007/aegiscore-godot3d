@@ -14,6 +14,7 @@ const AegisRenderer3DScript := preload("res://scripts/aegis_renderer_3d.gd")
 const AudioSynthScript := preload("res://scripts/audio_synth.gd")
 const AccountManagerScript := preload("res://scripts/account_manager.gd")
 const AccountModalScript := preload("res://scripts/account_modal.gd")
+const AppUpdateCheckerScript := preload("res://scripts/app_update_checker.gd")
 
 const QUALITY_NAMES: Array[String] = ["Low", "Med", "High"]
 const CATEGORY_IDS: Array[String] = ["offense", "defense", "utility", "workshop"]
@@ -31,6 +32,7 @@ var engine: DefenseEngineScript
 var renderer_3d: AegisRenderer3DScript
 var audio_synth: AudioSynthScript
 var account_manager: AccountManagerScript
+var update_checker: AppUpdateCheckerScript
 
 # Game & HUD State
 var _state: int = STATE_TITLE
@@ -65,6 +67,7 @@ var _btn_title_account: AccountModalScript.AccountAvatarPill
 var _btn_title_sound: Button
 var _title_sound_icon: VectorIcon
 var _btn_title_settings: Button
+var _title_update_banner: AppUpdateCheckerScript.UpdateBanner
 
 # Playing Top HUD (Single-Row Transparent Floating Bar <= 50px)
 var _top_panel: PanelContainer
@@ -102,6 +105,7 @@ var _btn_set_quality: Button
 var _btn_set_oled: Button
 var _btn_set_perf: Button
 var _btn_set_offline: Button
+var _btn_set_updates: Button
 
 var _account_modal: AccountModalScript
 
@@ -826,6 +830,12 @@ func _ready() -> void:
 	)
 	account_manager.attach_http_host(self)
 
+	update_checker = AppUpdateCheckerScript.new()
+	update_checker.name = "AppUpdateChecker"
+	update_checker.setup(AppUpdateCheckerScript.APP_VERSION, AppUpdateCheckerScript.PACKAGE_ID)
+	add_child(update_checker)
+	update_checker.status_changed.connect(_on_update_status_changed)
+
 	_build_hud()
 	_apply_safe_area_insets()
 	var vp := get_viewport()
@@ -836,6 +846,7 @@ func _ready() -> void:
 	_rebuild_upgrade_cards()
 	_enter_title_state()
 	_refresh_hud()
+	update_checker.check_for_updates(false)
 
 
 func _exit_tree() -> void:
@@ -846,6 +857,11 @@ func _exit_tree() -> void:
 			account_manager.sync_now()
 		account_manager.dispose()
 		account_manager = null
+	if update_checker != null:
+		if update_checker.status_changed.is_connected(_on_update_status_changed):
+			update_checker.status_changed.disconnect(_on_update_status_changed)
+		update_checker.dispose()
+		update_checker = null
 	_upgrade_cards.clear()
 	_ws_modal_rows.clear()
 	_tab_buttons.clear()
@@ -1480,6 +1496,19 @@ func _build_title_overlay(parent: Control) -> void:
 	title_lbl.add_theme_constant_override("outline_size", 7)
 	header_box.add_child(title_lbl)
 
+	# Phone-first Update Banner on Title Overlay (hidden unless update available)
+	_title_update_banner = AppUpdateCheckerScript.UpdateBanner.new()
+	_title_update_banner.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	_title_update_banner.offset_left = 12
+	_title_update_banner.offset_right = -12
+	_title_update_banner.offset_top = -224
+	_title_update_banner.offset_bottom = -160
+	_title_update_banner.update_now_pressed.connect(_on_update_now_pressed)
+	_title_update_banner.later_pressed.connect(_on_update_later_pressed)
+	_title_root.add_child(_title_update_banner)
+	if update_checker != null:
+		_title_update_banner.sync_from_checker(update_checker)
+
 	# Lower-third single big glowing PLAY button (>= 230x60px)
 	var play_holder := CenterContainer.new()
 	play_holder.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
@@ -1708,8 +1737,8 @@ func _build_settings_modal(parent: Control) -> void:
 	_settings_modal.set_anchors_preset(Control.PRESET_CENTER)
 	_settings_modal.offset_left = -175
 	_settings_modal.offset_right = 175
-	_settings_modal.offset_top = -258
-	_settings_modal.offset_bottom = 258
+	_settings_modal.offset_top = -286
+	_settings_modal.offset_bottom = 286
 	_settings_modal.add_theme_stylebox_override("panel", _make_panel_style(Color(0.03, 0.06, 0.13, 0.97), Color(0.24, 0.84, 0.98, 0.80), 14, 14, 12, 2))
 	_settings_modal.visible = false
 	parent.add_child(_settings_modal)
@@ -1762,6 +1791,11 @@ func _build_settings_modal(parent: Control) -> void:
 	_btn_set_offline = _make_touch_button("OFFLINE CLAIM", Color(0.28, 0.20, 0.52), Vector2(0, 44), 13, 10)
 	_btn_set_offline.pressed.connect(_on_open_offline_from_settings)
 	vbox.add_child(_btn_set_offline)
+
+	_btn_set_updates = _make_touch_button("CHECK FOR UPDATES · v%s" % AppUpdateCheckerScript.APP_VERSION, Color(0.10, 0.26, 0.42), Vector2(44, 44), 12, 10)
+	_btn_set_updates.name = "CheckUpdatesBtn"
+	_btn_set_updates.pressed.connect(_on_check_updates_pressed)
+	vbox.add_child(_btn_set_updates)
 
 	var btn_restart := _make_touch_button("RESTART RUN", Color(0.50, 0.16, 0.22), Vector2(0, 46), 14, 10)
 	btn_restart.name = "RestartRunBtn"
@@ -2130,6 +2164,10 @@ func _refresh_hud() -> void:
 	_btn_set_oled.text = "OLED 15 FPS: %s" % ("ON" if renderer_3d.oled_dimmer else "OFF")
 	_btn_set_perf.text = "PERF HUD: %s" % ("ON" if _show_perf_pill else "OFF")
 	_btn_set_offline.text = "OFFLINE CLAIM (READY)" if not _pending_offline_report.is_empty() else "OFFLINE CLAIM"
+	if _btn_set_updates != null and update_checker != null:
+		_btn_set_updates.text = update_checker.get_settings_button_text()
+	if _title_update_banner != null and update_checker != null:
+		_title_update_banner.sync_from_checker(update_checker)
 
 	# Optional Perf pill (only updated & visible if user explicitly opted in!)
 	if _show_perf_pill and _state == STATE_PLAYING:
@@ -2548,3 +2586,29 @@ func _make_panel_style(bg: Color, border: Color, radius: int = 8, pad_x: int = 7
 	sb.content_margin_top = pad_y
 	sb.content_margin_bottom = pad_y
 	return sb
+
+
+func _on_update_status_changed(_snapshot: Dictionary) -> void:
+	if _btn_set_updates != null and update_checker != null:
+		_btn_set_updates.text = update_checker.get_settings_button_text()
+	if _title_update_banner != null and update_checker != null:
+		_title_update_banner.sync_from_checker(update_checker)
+
+
+func _on_check_updates_pressed() -> void:
+	if update_checker == null:
+		return
+	if update_checker.has_pending_update():
+		update_checker.open_store_url()
+	else:
+		update_checker.check_for_updates(true)
+
+
+func _on_update_now_pressed() -> void:
+	if update_checker != null:
+		update_checker.open_store_url()
+
+
+func _on_update_later_pressed() -> void:
+	if update_checker != null:
+		update_checker.snooze_version()
