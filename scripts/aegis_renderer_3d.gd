@@ -2,9 +2,9 @@ class_name AegisRenderer3D
 extends Node3D
 
 ## Ultra-fast Mobile 3D Orbital Renderer for AegisCore (Godot 4.7.2 gl_compatibility).
-## Achieves <= 13 total 3D draw calls even during dense Wave 30+ sieges with 250 enemies,
-## 300 laser bolts, and 200 hit-sparks via MultiMeshInstance3D (use_colors = true),
-## procedural low-poly faceted neon polyhedra, baked OLED tactical grid texture,
+## Achieves <= 14 total 3D draw calls even during dense Wave 30+ sieges with 250 enemies,
+## 300 laser bolts, 200 hit-sparks, and a 220-star backdrop via MultiMeshInstance3D,
+## sub-frame alpha interpolation for butter-smooth 120Hz+ rendering,
 ## Quality Presets (Low/Med/High), and OLED Low-Power Dimmer Mode (15 FPS).
 
 const DefenseEngineScript := preload("res://scripts/defense_engine.gd")
@@ -16,6 +16,7 @@ const QUALITY_HIGH := 2
 const MAX_BOLT_SPARK_INSTANCES := DefenseEngineScript.MAX_BOLTS + DefenseEngineScript.MAX_SPARKS
 const MAX_PROTECTORS_VIS := 64
 const MAX_WARDENS_VIS := 16
+const STARFIELD_COUNT := 220
 
 # Bright Neon Palette
 const PALETTE_STD: Array[Color] = [
@@ -43,6 +44,7 @@ var quality_preset: int = QUALITY_MED
 var oled_dimmer: bool = false
 var _spark_render_cap: int = 140
 var _anim_time: float = 0.0
+var last_sync_alpha: float = 1.0
 
 # Scene nodes
 var camera: Camera3D
@@ -51,11 +53,13 @@ var env_res: Environment
 var key_light: DirectionalLight3D
 var core_light: OmniLight3D
 
-# Arena + Articulated 3D Turret (6 draw calls total)
+# Arena + Starfield + Articulated 3D Turret (7 draw calls total)
 var deck_mesh_inst: MeshInstance3D
 var deck_mat: StandardMaterial3D
 var range_ring_inst: MeshInstance3D
 var range_ring_mat: StandardMaterial3D
+var mm_starfield: MultiMeshInstance3D
+var starfield_mat: StandardMaterial3D
 var core_pedestal_inst: MeshInstance3D
 var core_pedestal_mat: StandardMaterial3D
 var mm_gyro_rings: MultiMeshInstance3D
@@ -91,14 +95,16 @@ func _ready() -> void:
 func _build_environment_and_camera() -> void:
 	env_res = Environment.new()
 	env_res.background_mode = Environment.BG_COLOR
-	env_res.background_color = Color(0.015, 0.025, 0.055, 1.0)
+	env_res.background_color = Color(0.010, 0.018, 0.042, 1.0)
 	env_res.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env_res.ambient_light_color = Color(0.24, 0.34, 0.54, 1.0)
-	env_res.ambient_light_energy = 0.78
+	env_res.ambient_light_color = Color(0.24, 0.36, 0.58, 1.0)
+	env_res.ambient_light_energy = 0.82
+	env_res.tonemap_mode = Environment.TONE_MAPPER_ACES
+	env_res.tonemap_exposure = 1.10
 	env_res.glow_enabled = true
-	env_res.glow_intensity = 0.55
-	env_res.glow_bloom = 0.14
-	env_res.glow_hdr_threshold = 0.92
+	env_res.glow_intensity = 0.62
+	env_res.glow_bloom = 0.16
+	env_res.glow_hdr_threshold = 0.88
 
 	world_env = WorldEnvironment.new()
 	world_env.name = "WorldEnvironment"
@@ -123,26 +129,21 @@ func _build_environment_and_camera() -> void:
 	core_light.shadow_enabled = false
 	add_child(core_light)
 
-	# Portrait-tuned angled 3D orbital camera (arena framed cleanly above bottom HUD)
+	# Portrait-tuned angled 3D orbital camera (arena framed cleanly in reclaimed open viewport)
 	camera = Camera3D.new()
 	camera.name = "OrbitalCamera"
 	camera.keep_aspect = Camera3D.KEEP_WIDTH
-	camera.fov = 52.0
+	camera.fov = 50.0
 	camera.near = 1.0
-	camera.far = 140.0
+	camera.far = 160.0
 	camera.current = true
 	add_child(camera)
-	camera.look_at_from_position(Vector3(0.0, 41.0, 31.5), Vector3(0.0, 0.0, 6.2), Vector3.UP)
+	camera.look_at_from_position(Vector3(0.0, 41.2, 31.6), Vector3(0.0, 0.0, 4.4), Vector3.UP)
 
 
 func _build_arena() -> void:
-	# 1. Dark-OLED Tactical Grid Deck (single draw call via procedural 512x512 grid texture)
-	var deck_mesh := CylinderMesh.new()
-	deck_mesh.top_radius = DefenseEngineScript.WORLD_RADIUS + 0.6
-	deck_mesh.bottom_radius = DefenseEngineScript.WORLD_RADIUS + 0.9
-	deck_mesh.height = 0.45
-	deck_mesh.radial_segments = 48
-	deck_mesh.rings = 1
+	# 1. Dark-OLED Tactical Grid Deck (single draw call with exact centered planar UVs)
+	var deck_mesh := _build_orbital_deck_mesh(DefenseEngineScript.WORLD_RADIUS + 0.7, 0.45, 64)
 
 	deck_mat = StandardMaterial3D.new()
 	deck_mat.albedo_texture = _generate_oled_grid_texture()
@@ -155,9 +156,12 @@ func _build_arena() -> void:
 	deck_mesh_inst.name = "OLEDGridDeck"
 	deck_mesh_inst.mesh = deck_mesh
 	deck_mesh_inst.material_override = deck_mat
-	deck_mesh_inst.position = Vector3(0.0, -0.24, 0.0)
+	deck_mesh_inst.position = Vector3(0.0, -0.02, 0.0)
 	deck_mesh_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(deck_mesh_inst)
+
+	# 1b. Crisp Deep-Space Starfield Backdrop (single MultiMesh = 1 draw call)
+	_build_starfield()
 
 	# 2. Glowing Circular Attack Range Ring (dynamically scaled to engine.stat_range)
 	var ring_mesh := TorusMesh.new()
@@ -201,7 +205,7 @@ func _build_articulated_turret() -> void:
 	core_pedestal_inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(core_pedestal_inst)
 
-	# 4. Counter-Rotating Glowing Energy Gyro Rings (2 instances in 1 MultiMesh = 1 draw call)
+	# 4. Counter-Rotating Glowing Energy Gyro Rings + Priority Target Reticle (3 instances = 1 draw call)
 	var gyro_mesh := TorusMesh.new()
 	gyro_mesh.inner_radius = 0.90
 	gyro_mesh.outer_radius = 1.02
@@ -216,13 +220,15 @@ func _build_articulated_turret() -> void:
 	gyro_mm.transform_format = MultiMesh.TRANSFORM_3D
 	gyro_mm.use_colors = true
 	gyro_mm.mesh = gyro_mesh
-	gyro_mm.instance_count = 2
+	gyro_mm.instance_count = 3
+	gyro_mm.visible_instance_count = 2
 
 	mm_gyro_rings = MultiMeshInstance3D.new()
 	mm_gyro_rings.name = "GyroRingsMultiMesh"
 	mm_gyro_rings.multimesh = gyro_mm
 	mm_gyro_rings.material_override = gyro_mat
 	mm_gyro_rings.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mm_gyro_rings.custom_aabb = AABB(Vector3(-28.0, -4.0, -28.0), Vector3(56.0, 16.0, 56.0))
 	add_child(mm_gyro_rings)
 
 	# 5. Articulated Twin Recoiling Barrels + Breech Housing (3 instances in 1 MultiMesh = 1 draw call)
@@ -386,11 +392,14 @@ func set_quality(preset: int) -> void:
 
 func set_oled_dimmer(enabled: bool) -> void:
 	oled_dimmer = enabled
-	Engine.max_fps = 15 if enabled else 60
+	# Unlock native display refresh (120Hz+ with VSync) when OLED battery saver is off
+	Engine.max_fps = 15 if enabled else 0
 	if enabled:
 		_apply_oled_visuals()
 	else:
-		env_res.background_color = Color(0.015, 0.025, 0.055, 1.0)
+		env_res.background_color = Color(0.010, 0.018, 0.042, 1.0)
+		if mm_starfield != null:
+			mm_starfield.visible = true
 		_enemy_mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
 		deck_mat.albedo_color = Color(1.0, 1.0, 1.0, 1.0)
 		core_pedestal_mat.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
@@ -402,6 +411,8 @@ func _apply_oled_visuals() -> void:
 	env_res.background_color = Color(0.0, 0.0, 0.0, 1.0)
 	env_res.glow_enabled = false
 	core_light.visible = false
+	if mm_starfield != null:
+		mm_starfield.visible = false
 	_spark_render_cap = 32
 	_enemy_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	core_pedestal_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -430,6 +441,17 @@ func screen_to_deck(screen_pos: Vector2) -> Vector2:
 func sync_from_engine(engine: DefenseEngineScript, dt: float) -> void:
 	_anim_time += dt * (0.4 if oled_dimmer else 1.0)
 	var pal: Array[Color] = PALETTE_OLED if oled_dimmer else PALETTE_STD
+	var a: float = clampf(engine.interp_alpha, 0.0, 1.0)
+	last_sync_alpha = a
+
+	# Slow deep-space starfield orbital drift
+	if mm_starfield != null and mm_starfield.visible:
+		mm_starfield.rotation.y = _anim_time * 0.018
+
+	# Dynamic muzzle & shield impact flash on core OmniLight
+	if core_light.visible:
+		core_light.light_energy = 2.1 + engine.muzzle_flash * 1.45 + engine.shield_flash * 2.4
+		core_light.light_color = Color(0.18, 0.85, 0.98, 1.0).lerp(Color(1.0, 0.36, 0.42, 1.0), engine.shield_flash * 0.85)
 
 	# 1. Range ring scale & pulse
 	var r := engine.stat_range
@@ -450,10 +472,11 @@ func sync_from_engine(engine: DefenseEngineScript, dt: float) -> void:
 	var inner_basis := Basis.from_euler(Vector3(-0.55, -_anim_time * 2.05, 0.48)).scaled(Vector3(1.12, 1.12, 1.12))
 	gyro_mm.set_instance_transform(1, Transform3D(inner_basis, Vector3(0.0, 1.15, 0.0)))
 	gyro_mm.set_instance_color(1, pal[DefenseEngineScript.COL_GOLD] * (0.9 if oled_dimmer else 1.35))
+	var prio_reticle_shown := false
 
-	# Articulated rotating twin barrels with independent recoil kickback
+	# Articulated rotating twin barrels with sub-frame alpha interpolation & recoil kickback
 	# Note: Engine 2D (x, y) maps to 3D (x, 0, y) so angle = atan2(y, x) maps to rotation.y = -angle
-	var yaw := -engine.turret_angle
+	var yaw := -lerp_angle(engine.prev_turret_angle, engine.turret_angle, a)
 	var yaw_basis := Basis(Vector3.UP, yaw)
 	var barrel_mm := mm_barrels.multimesh
 
@@ -503,16 +526,37 @@ func sync_from_engine(engine: DefenseEngineScript, dt: float) -> void:
 	var aura_tint := Color(aura_col.r, aura_col.g, aura_col.b, 0.07 if oled_dimmer else 0.14)
 	var boost := 1.0 if oled_dimmer else 1.25
 
+	var e_active := engine.e_active
+	var e_arch := engine.e_arch
+	var e_px := engine.e_prev_x
+	var e_py := engine.e_prev_y
+	var e_x := engine.e_x
+	var e_y := engine.e_y
+	var e_prot_arr := engine.e_prev_rot
+	var e_rot_arr := engine.e_rot
+	var e_flash := engine.e_hit_flash
+	var e_shld := engine.e_protected
+	var e_id := engine.e_id
+	var e_rad := engine.e_radius
+	var prio_id := engine.priority_target_id
+	var one_minus_a := 1.0 - a
+
 	for i in DefenseEngineScript.MAX_ENEMIES:
-		if engine.e_active[i] == 0:
+		if e_active[i] == 0:
 			continue
-		var arch := engine.e_arch[i]
-		var ex := engine.e_x[i]
-		var ez := engine.e_y[i]
-		var erot := engine.e_rot[i]
-		var flash := engine.e_hit_flash[i]
-		var is_prot := engine.e_protected[i] == 1
-		var is_prio := (engine.priority_target_id != -1 and engine.e_id[i] == engine.priority_target_id)
+		var arch := e_arch[i]
+		var ex := e_px[i] * one_minus_a + e_x[i] * a
+		var ez := e_py[i] * one_minus_a + e_y[i] * a
+		var erot := lerp_angle(e_prot_arr[i], e_rot_arr[i], a) if arch == DefenseEngineScript.ARCH_DART else (e_prot_arr[i] * one_minus_a + e_rot_arr[i] * a)
+		var flash := e_flash[i]
+		var is_prot := e_shld[i] == 1
+		var is_prio := (prio_id != -1 and e_id[i] == prio_id)
+		if is_prio and not prio_reticle_shown:
+			var ret_s := (e_rad[i] + 0.55) * (1.0 + sin(_anim_time * 8.0) * 0.08)
+			var ret_basis := Basis(Vector3.UP, _anim_time * 3.2).scaled(Vector3(ret_s, 0.35, ret_s))
+			gyro_mm.set_instance_transform(2, Transform3D(ret_basis, Vector3(ex, 0.25, ez)))
+			gyro_mm.set_instance_color(2, pal[DefenseEngineScript.COL_GOLD] * (1.2 if oled_dimmer else 2.0))
+			prio_reticle_shown = true
 
 		match arch:
 			DefenseEngineScript.ARCH_SCOUT:
@@ -593,6 +637,7 @@ func sync_from_engine(engine: DefenseEngineScript, dt: float) -> void:
 					ward_mm.set_instance_color(c_ward, col)
 					c_ward += 1
 
+	gyro_mm.visible_instance_count = 3 if prio_reticle_shown else 2
 	sb_mm.visible_instance_count = c_sb
 	dart_mm.visible_instance_count = c_dart
 	art_mm.visible_instance_count = c_art
@@ -608,8 +653,10 @@ func sync_from_engine(engine: DefenseEngineScript, dt: float) -> void:
 	for i in DefenseEngineScript.MAX_BOLTS:
 		if engine.b_active[i] == 0:
 			continue
-		var bx := engine.b_x[i]
-		var bz := engine.b_y[i]
+		var bpx := engine.b_prev_x[i]
+		var bpy := engine.b_prev_y[i]
+		var bx := bpx + (engine.b_x[i] - bpx) * a
+		var bz := bpy + (engine.b_y[i] - bpy) * a
 		var ang := -atan2(engine.b_vy[i], engine.b_vx[i])
 		var is_en := engine.b_is_enemy[i] == 1
 		var b_scale := Vector3(0.55, 0.28, 0.28) if is_en else Vector3(1.15, 0.14, 0.14)
@@ -638,6 +685,7 @@ func sync_from_engine(engine: DefenseEngineScript, dt: float) -> void:
 func get_active_3d_draw_calls() -> int:
 	var calls := 0
 	if deck_mesh_inst.visible: calls += 1
+	if mm_starfield != null and mm_starfield.visible and mm_starfield.multimesh.visible_instance_count != 0: calls += 1
 	if range_ring_inst.visible: calls += 1
 	if core_pedestal_inst.visible: calls += 1
 	if mm_gyro_rings.visible and mm_gyro_rings.multimesh.visible_instance_count != 0: calls += 1
@@ -651,6 +699,109 @@ func get_active_3d_draw_calls() -> int:
 	if mm_protector_shields.multimesh.visible_instance_count > 0: calls += 1
 	if mm_bolts_sparks.multimesh.visible_instance_count > 0: calls += 1
 	return calls
+
+
+func _build_starfield() -> void:
+	var star_mesh := BoxMesh.new()
+	star_mesh.size = Vector3(1.0, 1.0, 1.0)
+	starfield_mat = StandardMaterial3D.new()
+	starfield_mat.vertex_color_use_as_albedo = true
+	starfield_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	mm.mesh = star_mesh
+	mm.instance_count = STARFIELD_COUNT
+	mm.visible_instance_count = STARFIELD_COUNT
+
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 0x57A8F1E1
+	var star_palette := [
+		Color(0.76, 0.90, 1.0, 1.0),
+		Color(0.32, 0.85, 0.98, 1.0),
+		Color(0.98, 0.86, 0.56, 1.0),
+		Color(0.68, 0.62, 1.0, 1.0),
+	]
+	for i in STARFIELD_COUNT:
+		var ang := rng.randf() * TAU
+		var rad := rng.randf_range(16.0, 68.0)
+		var y_pos := rng.randf_range(-24.0, -4.5)
+		var sz := rng.randf_range(0.11, 0.34)
+		var pos := Vector3(cos(ang) * rad, y_pos, sin(ang) * rad)
+		var basis := Basis.from_euler(Vector3(rng.randf() * PI, rng.randf() * PI, 0.0)).scaled(Vector3(sz, sz, sz))
+		mm.set_instance_transform(i, Transform3D(basis, pos))
+		var base_c: Color = star_palette[i % star_palette.size()]
+		var lum := rng.randf_range(0.45, 1.25)
+		mm.set_instance_color(i, Color(base_c.r * lum, base_c.g * lum, base_c.b * lum, 1.0))
+
+	mm_starfield = MultiMeshInstance3D.new()
+	mm_starfield.name = "StarfieldBackdrop"
+	mm_starfield.multimesh = mm
+	mm_starfield.material_override = starfield_mat
+	mm_starfield.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mm_starfield.custom_aabb = AABB(Vector3(-80.0, -30.0, -80.0), Vector3(160.0, 36.0, 160.0))
+	add_child(mm_starfield)
+
+
+func _build_orbital_deck_mesh(radius: float, thickness: float, segments: int) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var center := Vector3(0.0, 0.0, 0.0)
+	var center_uv := Vector2(0.5, 0.5)
+	var bot_r := radius + 0.35
+	for i in segments:
+		var a0 := (float(i) / float(segments)) * TAU
+		var a1 := (float(i + 1) / float(segments)) * TAU
+		var c0 := cos(a0)
+		var s0 := sin(a0)
+		var c1 := cos(a1)
+		var s1 := sin(a1)
+
+		var p0 := Vector3(c0 * radius, 0.0, s0 * radius)
+		var p1 := Vector3(c1 * radius, 0.0, s1 * radius)
+		var uv0 := Vector2(0.5 + 0.5 * c0, 0.5 + 0.5 * s0)
+		var uv1 := Vector2(0.5 + 0.5 * c1, 0.5 + 0.5 * s1)
+
+		# Top circular tactical surface (Godot CW front-face winding facing +Y)
+		st.set_normal(Vector3.UP)
+		st.set_uv(center_uv)
+		st.add_vertex(center)
+		st.set_normal(Vector3.UP)
+		st.set_uv(uv0)
+		st.add_vertex(p0)
+		st.set_normal(Vector3.UP)
+		st.set_uv(uv1)
+		st.add_vertex(p1)
+
+		# Outer beveled rim skirt (outward CW front-face winding)
+		var b0 := Vector3(c0 * bot_r, -thickness, s0 * bot_r)
+		var b1 := Vector3(c1 * bot_r, -thickness, s1 * bot_r)
+		var n0 := Vector3(c0, 0.25, s0).normalized()
+		var n1 := Vector3(c1, 0.25, s1).normalized()
+		var rim_uv := Vector2(0.99, 0.5)
+
+		st.set_normal(n0)
+		st.set_uv(rim_uv)
+		st.add_vertex(b0)
+		st.set_normal(n1)
+		st.set_uv(rim_uv)
+		st.add_vertex(b1)
+		st.set_normal(n1)
+		st.set_uv(rim_uv)
+		st.add_vertex(p1)
+
+		st.set_normal(n0)
+		st.set_uv(rim_uv)
+		st.add_vertex(b0)
+		st.set_normal(n1)
+		st.set_uv(rim_uv)
+		st.add_vertex(p1)
+		st.set_normal(n0)
+		st.set_uv(rim_uv)
+		st.add_vertex(p0)
+
+	return st.commit()
 
 
 # =============================================================================
@@ -683,7 +834,9 @@ func _generate_oled_grid_texture() -> ImageTexture:
 				if gx < 0.032 or gy < 0.032:
 					c = c.lerp(grid_col, 0.42)
 
-				# Concentric radar rings
+				# Core docking bay halo + concentric radar rings
+				if absf(r - 0.088) < 0.011:
+					c = c.lerp(rim_col, 0.78)
 				for rr in [0.25, 0.50, 0.75]:
 					if absf(r - rr) < 0.008:
 						c = c.lerp(ring_col, 0.68)

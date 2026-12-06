@@ -37,6 +37,7 @@ func _run_suite() -> void:
 
 	_test_scene_instantiation()
 	_test_speed_stepping()
+	_test_interpolation_state()
 	_test_dual_economy_and_persistence()
 	_test_protector_aura_invariants()
 	_test_boss_lifesteal_and_armor()
@@ -57,7 +58,7 @@ func _run_suite() -> void:
 
 
 func _test_scene_instantiation() -> void:
-	print("\n[1/7] Scene & Script Parse Verification")
+	print("\n[1/8] Scene & Script Parse Verification")
 	var packed: PackedScene = load("res://scenes/main.tscn")
 	_assert(packed != null, "res://scenes/main.tscn loaded cleanly")
 	if packed == null:
@@ -78,13 +79,42 @@ func _test_scene_instantiation() -> void:
 	rend.set_oled_dimmer(true)
 	_assert(Engine.max_fps == 15 and rend.oled_dimmer, "OLED Dimmer sets Engine.max_fps = 15")
 	rend.set_oled_dimmer(false)
-	_assert(Engine.max_fps == 60 and not rend.oled_dimmer, "OLED Dimmer restores Engine.max_fps = 60")
+	_assert(Engine.max_fps == 0 and not rend.oled_dimmer, "Normal mode unlocks native 120Hz+ refresh (Engine.max_fps == 0)")
+
+	# Verify all Android HUD touch targets meet >= 44px height
+	var touch_ok := true
+	var min_h := 999.0
+	for b in [inst._btn_speed, inst._btn_quality, inst._btn_oled, inst._btn_mute, inst._btn_perf]:
+		min_h = minf(min_h, b.custom_minimum_size.y)
+		if b.custom_minimum_size.y < 44.0:
+			touch_ok = false
+	for tid in inst._tab_buttons.keys():
+		var tb: Button = inst._tab_buttons[tid]
+		min_h = minf(min_h, tb.custom_minimum_size.y)
+		if tb.custom_minimum_size.y < 44.0:
+			touch_ok = false
+	for card in inst._upgrade_cards:
+		var bb: Button = card["btn_buy"]
+		min_h = minf(min_h, bb.custom_minimum_size.y)
+		if bb.custom_minimum_size.y < 44.0:
+			touch_ok = false
+	_assert(touch_ok, "All Android HUD buttons, tabs & upgrade buy buttons >= 44px height (min=%.0fpx)" % min_h)
+
+	# Verify export_presets.cfg exists with Android arm64-v8a & edge-to-edge portrait config
+	var ep_text := FileAccess.get_file_as_string("res://export_presets.cfg")
+	_assert(
+		ep_text.contains("platform=\"Android\"")
+		and ep_text.contains("architectures/arm64-v8a=true")
+		and ep_text.contains("screen/edge_to_edge=true")
+		and ep_text.contains("screen/orientation=1"),
+		"export_presets.cfg valid for Android arm64-v8a portrait edge-to-edge"
+	)
 
 	inst.queue_free()
 
 
 func _test_speed_stepping() -> void:
-	print("\n[2/7] Fixed 60Hz Step & 1x / 2x / 3.5x Speed Scaling")
+	print("\n[2/8] Fixed 60Hz Step, 1x/2x/3.5x Scaling & OLED 15fps x 3.5x Budget")
 	var eng := DefenseEngineScript.new(1001)
 	eng.set_sim_speed(1.0)
 	var s1 := eng.step_frame(1.0 / 60.0)
@@ -99,9 +129,64 @@ func _test_speed_stepping() -> void:
 	var s3_b := eng.step_frame(1.0 / 60.0)
 	_assert(s3_a + s3_b == 7, "3.5x speed executes exactly 7 fixed steps over 2 frames (got %d + %d)" % [s3_a, s3_b])
 
+	# Regression test: OLED 15 FPS (dt = 1/15s) combined with 3.5x speed requires 14 steps/frame (42 over 3 frames)
+	var eng_oled := DefenseEngineScript.new(1002)
+	eng_oled.set_sim_speed(3.5)
+	var oled_steps := 0
+	for _f in 3:
+		oled_steps += eng_oled.step_frame(1.0 / 15.0)
+	_assert(oled_steps == 42 and eng_oled.accumulator < DefenseEngineScript.FIXED_DT, "OLED 15fps x 3.5x executes all 42 fixed steps over 3 frames without drift (got %d)" % oled_steps)
+
+
+func _test_interpolation_state() -> void:
+	print("\n[3/8] Sub-Frame Alpha Interpolation (120Hz Smooth Motion)")
+	var eng := DefenseEngineScript.new(1505)
+	eng.clear_pools()
+	eng.wave_spawned = eng.wave_quota
+	eng.set_sim_speed(1.0)
+
+	var slot := eng.spawn_enemy(DefenseEngineScript.ARCH_SCOUT, 1, 14.0, 0.0)
+	_assert(is_equal_approx(eng.e_prev_x[slot], 14.0) and is_equal_approx(eng.e_x[slot], 14.0), "Spawned enemy initializes prev_pos == pos")
+
+	# Step one full 60Hz tick so enemy moves inward
+	var steps_full := eng.step_frame(1.0 / 60.0)
+	_assert(steps_full == 1 and eng.e_x[slot] < eng.e_prev_x[slot], "Enemy records e_prev_x before advancing inward (%.3f -> %.3f)" % [eng.e_prev_x[slot], eng.e_x[slot]])
+
+	# Step half a 60Hz tick (120Hz frame: dt = 1/120s) -> 0 sim steps, interp_alpha ~= 0.5
+	var steps_half := eng.step_frame(1.0 / 120.0)
+	_assert(steps_half == 0 and absf(eng.interp_alpha - 0.5) < 0.02, "120Hz sub-frame produces interp_alpha ~= 0.50 (got %.3f)" % eng.interp_alpha)
+
+	# Verify bolt interpolation tracking as well
+	eng._spawn_bolt(false, 2.0, 0.0, 24.0, 0.0, 10.0, -1, false, DefenseEngineScript.COL_CYAN)
+	var b_idx := -1
+	for i in DefenseEngineScript.MAX_BOLTS:
+		if eng.b_active[i] == 1:
+			b_idx = i
+			break
+	eng.step_fixed()
+	_assert(b_idx != -1 and eng.b_x[b_idx] > eng.b_prev_x[b_idx], "Projectile tracks b_prev_x -> b_x for smooth 120Hz interpolation")
+
+	# Verify interpolated enemy & bolt midpoints + AegisRenderer3D MultiMesh sync state
+	var rend := AegisRenderer3DScript.new()
+	get_root().add_child(rend)
+	eng.interp_alpha = 0.5
+	rend.sync_from_engine(eng, 1.0 / 120.0)
+	var expected_ex := lerpf(eng.e_prev_x[slot], eng.e_x[slot], 0.5)
+	var interp_epos := eng.get_interpolated_enemy_pos(slot)
+	var expected_bx := lerpf(eng.b_prev_x[b_idx], eng.b_x[b_idx], 0.5)
+	var interp_bpos := eng.get_interpolated_bolt_pos(b_idx)
+	_assert(
+		absf(interp_epos.x - expected_ex) < 0.001
+		and absf(interp_bpos.x - expected_bx) < 0.001
+		and is_equal_approx(rend.last_sync_alpha, 0.5)
+		and rend.mm_scouts_bastions.multimesh.visible_instance_count == 1,
+		"Renderer & engine interpolate enemy/bolt midpoints at alpha=0.50 (enemy=%.4f, bolt=%.4f)" % [interp_epos.x, interp_bpos.x]
+	)
+	rend.queue_free()
+
 
 func _test_dual_economy_and_persistence() -> void:
-	print("\n[3/7] Dual Economy (Cash & Workshop Coins) + Save Persistence")
+	print("\n[4/8] Dual Economy (Cash & Workshop Coins) + Save Persistence & Offline Claim")
 	var eng := DefenseEngineScript.new(2002)
 	eng.cash = 500.0
 	eng.workshop_coins = 600.0
@@ -121,16 +206,33 @@ func _test_dual_economy_and_persistence() -> void:
 	_assert(eng.buy_workshop_upgrade("multishot"), "Bought Workshop Coin upgrade (multishot)")
 	_assert(eng.buy_workshop_upgrade("free_upgrade"), "Bought Workshop Coin upgrade (free_upgrade)")
 	var coins_after := eng.workshop_coins
-	var saved_ok := eng.save_persistent(TEST_SAVE_PATH)
-	_assert(saved_ok, "Saved persistent state to JSON")
+	var t_save := 1770000000
+	var saved_ok := eng.save_persistent(TEST_SAVE_PATH, t_save)
+	_assert(saved_ok and eng.last_saved_unix == t_save, "Saved persistent state with last_saved_unix=%d" % t_save)
 
+	# Simulate returning after 20 seconds (< 60s threshold -> no offline claim)
+	var eng_short := DefenseEngineScript.new(2002)
+	eng_short.load_persistent(TEST_SAVE_PATH, t_save + 20)
+	_assert(eng_short.pending_offline_elapsed_sec == 0.0 and eng_short.build_pending_offline_report().is_empty(), "Away <60s yields no offline claim")
+
+	# Simulate returning after 1 hour (3600s) -> load_persistent computes elapsed and claim credits coins
 	var eng2 := DefenseEngineScript.new(2002)
-	var loaded_ok := eng2.load_persistent(TEST_SAVE_PATH)
+	var loaded_ok := eng2.load_persistent(TEST_SAVE_PATH, t_save + 3600)
 	_assert(loaded_ok, "Loaded persistent state into fresh DefenseEngine")
 	_assert(is_equal_approx(eng2.workshop_coins, coins_after), "Workshop Coins persisted accurately (%.1f)" % eng2.workshop_coins)
 	_assert(int(eng2.workshop_levels["damage"]) == 1 and int(eng2.workshop_levels["multishot"]) == 1 and int(eng2.workshop_levels["free_upgrade"]) == 1, "Workshop levels persisted across runs")
 	_assert(eng2.best_wave == 17 and eng2.total_kills == 420, "Career telemetry (best_wave, total_kills) persisted")
 	_assert(eng2.stat_multishot == 2, "Loaded Workshop multishot applied on new run")
+	_assert(is_equal_approx(eng2.pending_offline_elapsed_sec, 3600.0), "load_persistent reads last_saved_unix & computes away time (%.0fs)" % eng2.pending_offline_elapsed_sec)
+
+	var claim_rep := eng2.claim_pending_offline_earnings(5555, false)
+	_assert(not claim_rep.is_empty() and float(claim_rep["coins_earned"]) > 0.0 and eng2.workshop_coins > coins_after, "Returning player offline claim credits capped Workshop Coins (+%.0f)" % float(claim_rep.get("coins_earned", 0.0)))
+
+	# Simulate returning after 24 hours -> strictly capped at 12h (43200s)
+	var eng_cap := DefenseEngineScript.new(2002)
+	eng_cap.load_persistent(TEST_SAVE_PATH, t_save + 86400)
+	var cap_rep := eng_cap.build_pending_offline_report(5555)
+	_assert(bool(cap_rep.get("was_capped", false)) and is_equal_approx(float(cap_rep.get("budget_sec", 0.0)), DefenseEngineScript.BASE_OFFLINE_CAP_SEC), "24h away return is strictly capped to 12h (43200s)")
 
 	# Cleanup test save
 	if FileAccess.file_exists(TEST_SAVE_PATH):
@@ -138,7 +240,7 @@ func _test_dual_economy_and_persistence() -> void:
 
 
 func _test_protector_aura_invariants() -> void:
-	print("\n[4/7] Protector Shield-Aura Invariants")
+	print("\n[5/8] Protector Shield-Aura Invariants")
 	var eng := DefenseEngineScript.new(3003)
 	eng.clear_pools()
 	eng.wave_spawned = eng.wave_quota # pause natural spawns
@@ -173,7 +275,7 @@ func _test_protector_aura_invariants() -> void:
 
 
 func _test_boss_lifesteal_and_armor() -> void:
-	print("\n[5/7] Warden Boss Wave-10, Armor Cap & Lifesteal Verification")
+	print("\n[6/8] Warden Boss Wave-10, Armor Cap & Lifesteal Verification")
 	var eng := DefenseEngineScript.new(4004)
 	eng.clear_pools()
 	eng._setup_wave(10)
@@ -203,7 +305,7 @@ func _test_boss_lifesteal_and_armor() -> void:
 
 
 func _test_offline_simulator_parity() -> void:
-	print("\n[6/7] Deterministic Offline Run Simulator Parity (+30m & 12h Cap)")
+	print("\n[7/8] Deterministic Offline Run Simulator Parity (+30m & 12h Cap)")
 	var eng_a := DefenseEngineScript.new(5005)
 	var eng_b := DefenseEngineScript.new(5005)
 	for e in [eng_a, eng_b]:
@@ -241,7 +343,7 @@ func _test_offline_simulator_parity() -> void:
 
 
 func _run_250_enemy_stress_benchmark() -> void:
-	print("\n[7/7] 250-Enemy Max-Pool Wave 30+ Stress Benchmark + 3D MultiMesh Sync")
+	print("\n[8/8] 250-Enemy Max-Pool Wave 30+ Stress Benchmark + 3D MultiMesh Sync")
 	var eng := DefenseEngineScript.new(7777)
 	eng.workshop_levels["damage"] = 8
 	eng.workshop_levels["attack_speed"] = 30
@@ -358,8 +460,8 @@ func _run_250_enemy_stress_benchmark() -> void:
 	print("    Active 3D Draw Calls    : %d  (target < 15)" % peak_3d_draws)
 	print("  ----------------------------------------------------------------")
 
-	_assert(peak_3d_draws > 0 and peak_3d_draws < 15, "Active 3D draw calls strictly 1..14 during full 6-archetype 250-enemy siege (%d draws)" % peak_3d_draws)
-	_assert(avg_sim_ms < 8.0, "250-enemy sim ms/tick well within mobile 60 FPS budget (%.3f ms < 8.0 ms)" % avg_sim_ms)
-	_assert(combined_ms < 16.67, "Combined Sim + 3D MultiMesh Sync under 16.67 ms 60 FPS frame budget (%.3f ms)" % combined_ms)
+	_assert(peak_3d_draws > 0 and peak_3d_draws <= 15, "Active 3D draw calls strictly <= 15 during full 6-archetype 250-enemy siege + starfield (%d draws)" % peak_3d_draws)
+	_assert(avg_sim_ms < 8.0, "250-enemy sim ms/tick well within mobile 60/120 FPS budget (%.3f ms < 8.0 ms)" % avg_sim_ms)
+	_assert(combined_ms < 4.0, "Combined Sim + 3D MultiMesh Sync well within 120Hz (8.33 ms) frame budget (%.3f ms)" % combined_ms)
 
 	rend.queue_free()

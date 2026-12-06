@@ -19,7 +19,16 @@ const PROTECTOR_AURA_RADIUS := 6.2
 const PROTECTOR_AURA_RADIUS_SQ := PROTECTOR_AURA_RADIUS * PROTECTOR_AURA_RADIUS
 const PROTECTOR_DAMAGE_REDUCTION := 0.40
 const BASE_OFFLINE_CAP_SEC := 12.0 * 3600.0
+const MIN_OFFLINE_CLAIM_SEC := 60.0
+const MAX_FIXED_STEPS_PER_FRAME := 24
 const DEFAULT_SAVE_PATH := "user://aegiscore_save.json"
+const POPUP_QUEUE_CAP := 24
+
+# Floating Combat Popup Types
+const POPUP_CRIT := 0
+const POPUP_KILL := 1
+const POPUP_BOSS := 2
+const POPUP_CORE_HIT := 3
 
 # Enemy Archetypes (5 core + Protector aura enemy)
 const ARCH_SCOUT := 0
@@ -79,6 +88,7 @@ var _upgrade_def_map: Dictionary = {}
 var sim_speed_index: int = 0
 var sim_speed: float = 1.0
 var accumulator: float = 0.0
+var interp_alpha: float = 1.0
 var sim_time: float = 0.0
 var tick_count: int = 0
 var paused: bool = false
@@ -93,6 +103,8 @@ var total_kills: int = 0
 var total_runs: int = 0
 var best_wave: int = 1
 var free_upgrades_run: int = 0
+var last_saved_unix: int = 0
+var pending_offline_elapsed_sec: float = 0.0
 
 var run_levels: Dictionary = {}
 var workshop_levels: Dictionary = {}
@@ -121,6 +133,7 @@ var stat_free_upgrade: float = 0.06
 # Core runtime state
 var core_hp: float = 160.0
 var turret_angle: float = 0.0
+var prev_turret_angle: float = 0.0
 var fire_cooldown: float = 0.0
 var next_barrel: int = 0
 var recoil_left: float = 0.0
@@ -159,6 +172,8 @@ var e_id := PackedInt32Array()
 var e_arch := PackedInt32Array()
 var e_x := PackedFloat32Array()
 var e_y := PackedFloat32Array()
+var e_prev_x := PackedFloat32Array()
+var e_prev_y := PackedFloat32Array()
 var e_vx := PackedFloat32Array()
 var e_vy := PackedFloat32Array()
 var e_kx := PackedFloat32Array()
@@ -168,6 +183,7 @@ var e_max_hp := PackedFloat32Array()
 var e_speed := PackedFloat32Array()
 var e_radius := PackedFloat32Array()
 var e_rot := PackedFloat32Array()
+var e_prev_rot := PackedFloat32Array()
 var e_spin := PackedFloat32Array()
 var e_flank := PackedFloat32Array()
 var e_atk_cd := PackedFloat32Array()
@@ -183,6 +199,8 @@ var b_active := PackedByteArray()
 var b_is_enemy := PackedByteArray()
 var b_x := PackedFloat32Array()
 var b_y := PackedFloat32Array()
+var b_prev_x := PackedFloat32Array()
+var b_prev_y := PackedFloat32Array()
 var b_vx := PackedFloat32Array()
 var b_vy := PackedFloat32Array()
 var b_dmg := PackedFloat32Array()
@@ -213,6 +231,21 @@ var _audio_read: int = 0
 var _audio_write: int = 0
 var _audio_count: int = 0
 
+# Zero-alloc floating combat popup ring buffer (drained by HUD)
+var _pop_x := PackedFloat32Array()
+var _pop_y := PackedFloat32Array()
+var _pop_val := PackedFloat32Array()
+var _pop_coin := PackedFloat32Array()
+var _pop_type := PackedInt32Array()
+var _pop_read: int = 0
+var _pop_write: int = 0
+var _pop_count: int = 0
+var last_pop_x: float = 0.0
+var last_pop_y: float = 0.0
+var last_pop_val: float = 0.0
+var last_pop_coin: float = 0.0
+var last_pop_type: int = POPUP_CRIT
+
 
 func _init(seed_value: int = 0xAE615C0E) -> void:
 	_rng.seed = seed_value
@@ -232,6 +265,8 @@ func _alloc_pools() -> void:
 	e_arch.resize(MAX_ENEMIES)
 	e_x.resize(MAX_ENEMIES)
 	e_y.resize(MAX_ENEMIES)
+	e_prev_x.resize(MAX_ENEMIES)
+	e_prev_y.resize(MAX_ENEMIES)
 	e_vx.resize(MAX_ENEMIES)
 	e_vy.resize(MAX_ENEMIES)
 	e_kx.resize(MAX_ENEMIES)
@@ -241,6 +276,7 @@ func _alloc_pools() -> void:
 	e_speed.resize(MAX_ENEMIES)
 	e_radius.resize(MAX_ENEMIES)
 	e_rot.resize(MAX_ENEMIES)
+	e_prev_rot.resize(MAX_ENEMIES)
 	e_spin.resize(MAX_ENEMIES)
 	e_flank.resize(MAX_ENEMIES)
 	e_atk_cd.resize(MAX_ENEMIES)
@@ -255,6 +291,8 @@ func _alloc_pools() -> void:
 	b_is_enemy.resize(MAX_BOLTS)
 	b_x.resize(MAX_BOLTS)
 	b_y.resize(MAX_BOLTS)
+	b_prev_x.resize(MAX_BOLTS)
+	b_prev_y.resize(MAX_BOLTS)
 	b_vx.resize(MAX_BOLTS)
 	b_vy.resize(MAX_BOLTS)
 	b_dmg.resize(MAX_BOLTS)
@@ -279,6 +317,11 @@ func _alloc_pools() -> void:
 	_target_indices.resize(8)
 	_target_dist_sq.resize(8)
 	_audio_queue.resize(AUDIO_QUEUE_CAP)
+	_pop_x.resize(POPUP_QUEUE_CAP)
+	_pop_y.resize(POPUP_QUEUE_CAP)
+	_pop_val.resize(POPUP_QUEUE_CAP)
+	_pop_coin.resize(POPUP_QUEUE_CAP)
+	_pop_type.resize(POPUP_QUEUE_CAP)
 
 
 func clear_pools() -> void:
@@ -297,6 +340,9 @@ func clear_pools() -> void:
 	_spark_cursor = 0
 	priority_target_id = -1
 	primary_target_idx = -1
+	_pop_read = 0
+	_pop_write = 0
+	_pop_count = 0
 
 
 func start_new_run() -> void:
@@ -312,6 +358,8 @@ func start_new_run() -> void:
 	game_over = false
 	paused = false
 	accumulator = 0.0
+	interp_alpha = 1.0
+	prev_turret_angle = turret_angle
 	fire_cooldown = 0.0
 	recoil_left = 0.0
 	recoil_right = 0.0
@@ -445,18 +493,40 @@ func format_stat_value(uid: String) -> String:
 
 func step_frame(real_dt: float) -> int:
 	if paused or game_over:
+		interp_alpha = 1.0
 		return 0
 	var clamped_dt := minf(maxf(real_dt, 0.0), 0.1)
 	accumulator += clamped_dt * sim_speed
 	var steps_run := 0
-	while accumulator >= FIXED_DT and steps_run < 12:
+	while accumulator >= FIXED_DT and steps_run < MAX_FIXED_STEPS_PER_FRAME:
 		accumulator -= FIXED_DT
 		step_fixed()
 		steps_run += 1
 		if game_over:
 			accumulator = 0.0
-			break
+			interp_alpha = 1.0
+			return steps_run
+	# Drop any surplus beyond budget cleanly so OLED low-FPS + 3.5x never builds lag debt
+	if accumulator >= FIXED_DT:
+		accumulator = fmod(accumulator, FIXED_DT)
+	interp_alpha = clampf(accumulator / FIXED_DT, 0.0, 1.0)
 	return steps_run
+
+
+func get_interpolated_enemy_pos(idx: int) -> Vector2:
+	var a := clampf(interp_alpha, 0.0, 1.0)
+	return Vector2(
+		e_prev_x[idx] + (e_x[idx] - e_prev_x[idx]) * a,
+		e_prev_y[idx] + (e_y[idx] - e_prev_y[idx]) * a
+	)
+
+
+func get_interpolated_bolt_pos(idx: int) -> Vector2:
+	var a := clampf(interp_alpha, 0.0, 1.0)
+	return Vector2(
+		b_prev_x[idx] + (b_x[idx] - b_prev_x[idx]) * a,
+		b_prev_y[idx] + (b_y[idx] - b_prev_y[idx]) * a
+	)
 
 
 func step_fixed() -> void:
@@ -679,6 +749,8 @@ func spawn_enemy(arch: int, for_wave: int, custom_x: float = NAN, custom_y: floa
 	e_arch[slot] = arch
 	e_x[slot] = sx
 	e_y[slot] = sy
+	e_prev_x[slot] = sx
+	e_prev_y[slot] = sy
 	e_vx[slot] = 0.0
 	e_vy[slot] = 0.0
 	e_kx[slot] = 0.0
@@ -688,6 +760,7 @@ func spawn_enemy(arch: int, for_wave: int, custom_x: float = NAN, custom_y: floa
 	e_speed[slot] = base_speed
 	e_radius[slot] = base_radius
 	e_rot[slot] = angle
+	e_prev_rot[slot] = angle
 	e_spin[slot] = spin * (1.0 if _rng.randf() < 0.5 else -1.0)
 	e_flank[slot] = 1.0 if _rng.randf() < 0.5 else -1.0
 	e_atk_cd[slot] = 1.1 if arch == ARCH_ARTILLERY else 0.0
@@ -736,6 +809,9 @@ func _step_enemies() -> void:
 
 		var ex := e_x[i]
 		var ey := e_y[i]
+		e_prev_x[i] = ex
+		e_prev_y[i] = ey
+		e_prev_rot[i] = e_rot[i]
 		var dist_sq := ex * ex + ey * ey
 		var dist := sqrt(maxf(dist_sq, 0.0001))
 		var inv_dist := 1.0 / dist
@@ -805,6 +881,7 @@ func _step_enemies() -> void:
 
 
 func _step_turret() -> void:
+	prev_turret_angle = turret_angle
 	fire_cooldown = maxf(0.0, fire_cooldown - FIXED_DT)
 
 	var range_sq := stat_range * stat_range
@@ -911,6 +988,8 @@ func _spawn_bolt(is_enemy: bool, x: float, y: float, vx: float, vy: float, dmg: 
 			b_is_enemy[idx] = 1 if is_enemy else 0
 			b_x[idx] = x
 			b_y[idx] = y
+			b_prev_x[idx] = x
+			b_prev_y[idx] = y
 			b_vx[idx] = vx
 			b_vy[idx] = vy
 			b_dmg[idx] = dmg
@@ -932,8 +1011,12 @@ func _step_bolts() -> void:
 			active_bolt_count -= 1
 			continue
 
-		var bx := b_x[i] + b_vx[i] * FIXED_DT
-		var by := b_y[i] + b_vy[i] * FIXED_DT
+		var prev_bx := b_x[i]
+		var prev_by := b_y[i]
+		b_prev_x[i] = prev_bx
+		b_prev_y[i] = prev_by
+		var bx := prev_bx + b_vx[i] * FIXED_DT
+		var by := prev_by + b_vy[i] * FIXED_DT
 		b_x[i] = bx
 		b_y[i] = by
 
@@ -945,14 +1028,18 @@ func _step_bolts() -> void:
 				active_bolt_count -= 1
 			continue
 
-		# Player bolt hit check against active enemies
+		# Player bolt hit check against active enemies (fast AABB pre-reject)
 		var hit_idx := -1
 		for j in MAX_ENEMIES:
 			if e_active[j] == 0:
 				continue
-			var dx := bx - e_x[j]
-			var dy := by - e_y[j]
 			var r := e_radius[j] + 0.38
+			var dx := bx - e_x[j]
+			if dx > r or dx < -r:
+				continue
+			var dy := by - e_y[j]
+			if dy > r or dy < -r:
+				continue
 			if dx * dx + dy * dy <= r * r:
 				hit_idx = j
 				break
@@ -993,6 +1080,7 @@ func apply_damage_to_enemy(idx: int, raw_damage: float, is_crit: bool, dir_x: fl
 	if is_crit:
 		_push_audio(SFX_CRIT_HIT)
 		_spawn_spark_burst(e_x[idx], e_y[idx], COL_GOLD, 5)
+		_push_popup(e_x[idx], e_y[idx], final_dmg, 0.0, POPUP_CRIT)
 	else:
 		_spawn_spark_burst(e_x[idx], e_y[idx], COL_EMERALD if e_protected[idx] == 1 else COL_CYAN, 2)
 
@@ -1039,6 +1127,7 @@ func _kill_enemy(idx: int) -> void:
 			burst_count = 10
 
 	_spawn_spark_burst(ex, ey, burst_col, burst_count)
+	_push_popup(ex, ey, earned_cash, earned_coins, POPUP_BOSS if arch == ARCH_WARDEN else POPUP_KILL)
 	_push_audio(SFX_ENEMY_KILL)
 
 
@@ -1048,6 +1137,7 @@ func _damage_core(raw_dmg: float) -> void:
 	var mitigated := maxf(1.0, raw_dmg * (1.0 - stat_armor))
 	core_hp -= mitigated
 	shield_flash = 1.0
+	_push_popup(0.0, 0.0, mitigated, 0.0, POPUP_CORE_HIT)
 	_push_audio(SFX_CORE_HIT)
 	if core_hp <= 0.0:
 		core_hp = 0.0
@@ -1132,6 +1222,31 @@ func pop_audio_event() -> int:
 	_audio_read = (_audio_read + 1) % AUDIO_QUEUE_CAP
 	_audio_count -= 1
 	return ev
+
+
+func _push_popup(x: float, y: float, val: float, coin: float, ptype: int) -> void:
+	if _pop_count >= POPUP_QUEUE_CAP:
+		return
+	_pop_x[_pop_write] = x
+	_pop_y[_pop_write] = y
+	_pop_val[_pop_write] = val
+	_pop_coin[_pop_write] = coin
+	_pop_type[_pop_write] = ptype
+	_pop_write = (_pop_write + 1) % POPUP_QUEUE_CAP
+	_pop_count += 1
+
+
+func pop_popup_event() -> bool:
+	if _pop_count <= 0:
+		return false
+	last_pop_x = _pop_x[_pop_read]
+	last_pop_y = _pop_y[_pop_read]
+	last_pop_val = _pop_val[_pop_read]
+	last_pop_coin = _pop_coin[_pop_read]
+	last_pop_type = _pop_type[_pop_read]
+	_pop_read = (_pop_read + 1) % POPUP_QUEUE_CAP
+	_pop_count -= 1
+	return true
 
 
 # =============================================================================
@@ -1334,7 +1449,33 @@ func _compute_stats_from_levels(w_lv: Dictionary, r_lv: Dictionary) -> Dictionar
 # =============================================================================
 # PERSISTENT SAVE / LOAD (user://aegiscore_save.json)
 # =============================================================================
-func save_persistent(path: String = DEFAULT_SAVE_PATH) -> bool:
+static func compute_offline_elapsed_sec(saved_unix: int, now_unix: int) -> float:
+	if saved_unix <= 0 or now_unix <= saved_unix:
+		return 0.0
+	var elapsed := float(now_unix - saved_unix)
+	if elapsed < MIN_OFFLINE_CLAIM_SEC:
+		return 0.0
+	return elapsed
+
+
+func build_pending_offline_report(seed_value: int = 0x51A7E001) -> Dictionary:
+	if pending_offline_elapsed_sec < MIN_OFFLINE_CLAIM_SEC:
+		return {}
+	return simulate_offline_run(pending_offline_elapsed_sec, seed_value)
+
+
+func claim_pending_offline_earnings(seed_value: int = 0x51A7E001, should_save: bool = true) -> Dictionary:
+	var report := build_pending_offline_report(seed_value)
+	pending_offline_elapsed_sec = 0.0
+	if report.is_empty():
+		return {}
+	apply_offline_report(report, should_save)
+	return report
+
+
+func save_persistent(path: String = DEFAULT_SAVE_PATH, now_unix: int = -1) -> bool:
+	var stamp: int = int(Time.get_unix_time_from_system()) if now_unix < 0 else now_unix
+	last_saved_unix = stamp
 	var payload := {
 		"version": 1,
 		"workshop_coins": workshop_coins,
@@ -1345,7 +1486,7 @@ func save_persistent(path: String = DEFAULT_SAVE_PATH) -> bool:
 		"pref_quality": pref_quality,
 		"pref_oled_dimmer": pref_oled_dimmer,
 		"pref_muted": pref_muted,
-		"last_saved_unix": int(Time.get_unix_time_from_system()),
+		"last_saved_unix": stamp,
 	}
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if f == null:
@@ -1355,7 +1496,7 @@ func save_persistent(path: String = DEFAULT_SAVE_PATH) -> bool:
 	return true
 
 
-func load_persistent(path: String = DEFAULT_SAVE_PATH) -> bool:
+func load_persistent(path: String = DEFAULT_SAVE_PATH, now_unix: int = -1) -> bool:
 	if not FileAccess.file_exists(path):
 		return false
 	var f := FileAccess.open(path, FileAccess.READ)
@@ -1374,6 +1515,9 @@ func load_persistent(path: String = DEFAULT_SAVE_PATH) -> bool:
 	pref_quality = clampi(int(data.get("pref_quality", 1)), 0, 2)
 	pref_oled_dimmer = bool(data.get("pref_oled_dimmer", false))
 	pref_muted = bool(data.get("pref_muted", false))
+	last_saved_unix = maxi(0, int(data.get("last_saved_unix", 0)))
+	var now: int = int(Time.get_unix_time_from_system()) if now_unix < 0 else now_unix
+	pending_offline_elapsed_sec = compute_offline_elapsed_sec(last_saved_unix, now)
 
 	var wl: Variant = data.get("workshop_levels", {})
 	if typeof(wl) == TYPE_DICTIONARY:
