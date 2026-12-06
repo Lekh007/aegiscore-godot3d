@@ -90,9 +90,19 @@ var sim_speed: float = 1.0
 var accumulator: float = 0.0
 var interp_alpha: float = 1.0
 var sim_time: float = 0.0
+var run_time: float = 0.0
 var tick_count: int = 0
 var paused: bool = false
 var game_over: bool = false
+
+# Visual mutation, upgrade feedback & coin-arc telemetry hooks
+var upgrade_flash_timer: float = 0.0
+var last_upgraded_category: int = 0 # 0=Attack, 1=Defense, 2=Eco
+var total_run_upgrades: int = 0
+var coin_arc_seq: int = 0
+var last_kill_x: float = 0.0
+var last_kill_y: float = 0.0
+var last_kill_reward: int = 0
 
 # Economy & persistence
 var cash: float = 40.0
@@ -355,6 +365,13 @@ func start_new_run() -> void:
 	run_coins_earned = 0.0
 	run_kills = 0
 	free_upgrades_run = 0
+	run_time = 0.0
+	total_run_upgrades = 0
+	upgrade_flash_timer = 0.0
+	last_upgraded_category = 0
+	last_kill_x = 0.0
+	last_kill_y = 0.0
+	last_kill_reward = 0
 	game_over = false
 	paused = false
 	accumulator = 0.0
@@ -404,6 +421,71 @@ func is_upgrade_maxed(uid: String) -> bool:
 	return get_total_level(uid) >= int(def["max_lv"])
 
 
+func _tab_to_category(tab_name: String) -> int:
+	match tab_name:
+		"offense":
+			return 0
+		"defense":
+			return 1
+		"utility":
+			return 2
+	return 0
+
+
+func get_tower_weapon_tier() -> int:
+	var lv := (
+		get_total_level("damage")
+		+ get_total_level("attack_speed")
+		+ get_total_level("crit_chance")
+		+ get_total_level("crit_factor")
+		+ get_total_level("range")
+		+ get_total_level("multishot")
+	)
+	if lv >= 9:
+		return 3
+	elif lv >= 5:
+		return 2
+	elif lv >= 2:
+		return 1
+	return 0
+
+
+func get_tower_shield_tier() -> int:
+	var lv := (
+		get_total_level("max_hp")
+		+ get_total_level("regen")
+		+ get_total_level("armor")
+		+ get_total_level("knockback")
+		+ get_total_level("lifesteal")
+	)
+	if lv >= 8:
+		return 3
+	elif lv >= 4:
+		return 2
+	elif lv >= 1:
+		return 1
+	return 0
+
+
+func get_tower_eco_tier() -> int:
+	var lv := (
+		get_total_level("cash_bonus")
+		+ get_total_level("coin_bonus")
+		+ get_total_level("free_upgrade")
+	)
+	if lv >= 8:
+		return 3
+	elif lv >= 4:
+		return 2
+	elif lv >= 1:
+		return 1
+	return 0
+
+
+func is_idle_upgrade_cue_active() -> bool:
+	return total_run_upgrades == 0 and cash >= 15.0 and run_time >= 2.2
+
+
 func buy_run_upgrade(uid: String) -> bool:
 	if game_over or not _upgrade_def_map.has(uid):
 		return false
@@ -415,6 +497,9 @@ func buy_run_upgrade(uid: String) -> bool:
 	cash -= cost
 	var prev_max_hp := stat_max_hp
 	run_levels[uid] = int(run_levels[uid]) + 1
+	total_run_upgrades += 1
+	upgrade_flash_timer = 0.65
+	last_upgraded_category = _tab_to_category(str(_upgrade_def_map[uid]["tab"]))
 	recompute_stats()
 	if uid == "max_hp":
 		core_hp = minf(stat_max_hp, core_hp + (stat_max_hp - prev_max_hp))
@@ -433,6 +518,8 @@ func buy_workshop_upgrade(uid: String) -> bool:
 	workshop_coins -= cost
 	var prev_max_hp := stat_max_hp
 	workshop_levels[uid] = int(workshop_levels[uid]) + 1
+	upgrade_flash_timer = 0.65
+	last_upgraded_category = _tab_to_category(str(_upgrade_def_map[uid]["tab"]))
 	recompute_stats()
 	if uid == "max_hp":
 		core_hp = minf(stat_max_hp, core_hp + (stat_max_hp - prev_max_hp))
@@ -474,21 +561,34 @@ func recompute_stats() -> void:
 
 func format_stat_value(uid: String) -> String:
 	match uid:
-		"damage": return "%.1f" % stat_damage
-		"attack_speed": return "%.2f/s" % stat_attack_speed
+		"damage": return "%d" % int(round(stat_damage))
+		"attack_speed": return "%.1f/s" % stat_attack_speed
 		"crit_chance": return "%d%%" % int(round(stat_crit_chance * 100.0))
-		"crit_factor": return "%.2fx" % stat_crit_factor
-		"range": return "%.1fm" % stat_range
-		"multishot": return "%d tgt" % stat_multishot
+		"crit_factor": return "%.1f×" % stat_crit_factor
+		"range": return "%.1f" % stat_range
+		"multishot": return "%d" % stat_multishot
 		"max_hp": return "%d" % int(round(stat_max_hp))
 		"regen": return "%.1f/s" % stat_regen
 		"armor": return "%d%%" % int(round(stat_armor * 100.0))
 		"knockback": return "%.1f" % stat_knockback
 		"lifesteal": return "%.1f%%" % (stat_lifesteal * 100.0)
-		"cash_bonus": return "%.2fx" % stat_cash_bonus
-		"coin_bonus": return "%.2fx" % stat_coin_bonus
+		"cash_bonus": return "%.1f×" % stat_cash_bonus
+		"coin_bonus": return "%.1f×" % stat_coin_bonus
 		"free_upgrade": return "%d%%" % int(round(stat_free_upgrade * 100.0))
 	return "-"
+
+
+func format_popup_text(ptype: int, val: float, coin: float = 0.0) -> String:
+	match ptype:
+		POPUP_CRIT:
+			return "%d!" % int(round(val))
+		POPUP_KILL:
+			return "+$%d" % int(round(val))
+		POPUP_BOSS:
+			return "★ +%d" % int(round(coin))
+		POPUP_CORE_HIT:
+			return "-%d" % int(round(val))
+	return ""
 
 
 func step_frame(real_dt: float) -> int:
@@ -533,6 +633,7 @@ func step_fixed() -> void:
 	if game_over:
 		return
 	sim_time += FIXED_DT
+	run_time += FIXED_DT
 	tick_count += 1
 
 	# Decay visual timers
@@ -540,6 +641,8 @@ func step_fixed() -> void:
 	recoil_right = maxf(0.0, recoil_right - FIXED_DT * 5.5)
 	muzzle_flash = maxf(0.0, muzzle_flash - FIXED_DT * 9.0)
 	shield_flash = maxf(0.0, shield_flash - FIXED_DT * 3.8)
+	if upgrade_flash_timer > 0.0:
+		upgrade_flash_timer = maxf(0.0, upgrade_flash_timer - FIXED_DT)
 	if last_event_timer > 0.0:
 		last_event_timer = maxf(0.0, last_event_timer - FIXED_DT)
 
@@ -566,7 +669,7 @@ func _setup_wave(w: int) -> void:
 	wave_boss_spawned = false
 	wave_clear_delay = 0.0
 	if w % 10 == 0:
-		_set_banner("WARDEN BOSS WAVE %d" % w, 2.8)
+		_set_banner("★ W%d" % w, 2.4)
 		_push_audio(SFX_BOSS_SPAWN)
 
 
@@ -638,9 +741,9 @@ func _on_wave_cleared() -> void:
 	if free_procs > 0:
 		free_upgrades_run += free_procs
 		_push_audio(SFX_FREE_UPGRADE)
-		_set_banner("WAVE %d CLEARED  +%d FREE UPGRADE" % [wave, free_procs], 2.2)
+		_set_banner("★ +%d" % free_procs, 1.8)
 	else:
-		_set_banner("WAVE %d CLEARED  +$%d" % [wave, int(round(wave_cash_bonus))], 1.6)
+		_set_banner("+$%d" % int(round(wave_cash_bonus)), 1.4)
 
 	_setup_wave(wave + 1)
 
@@ -655,6 +758,8 @@ func _grant_random_free_upgrade(tab_name: String) -> bool:
 	var chosen: String = eligible[_rng.randi_range(0, eligible.size() - 1)]
 	var prev_max := stat_max_hp
 	run_levels[chosen] = int(run_levels[chosen]) + 1
+	upgrade_flash_timer = 0.65
+	last_upgraded_category = _tab_to_category(tab_name)
 	recompute_stats()
 	if chosen == "max_hp":
 		core_hp = minf(stat_max_hp, core_hp + (stat_max_hp - prev_max))
@@ -1103,6 +1208,10 @@ func _kill_enemy(idx: int) -> void:
 	run_coins_earned += earned_coins
 	run_kills += 1
 	total_kills += 1
+	coin_arc_seq += 1
+	last_kill_x = ex
+	last_kill_y = ey
+	last_kill_reward = maxi(1, int(round(earned_cash)))
 
 	e_active[idx] = 0
 	e_protected[idx] = 0
@@ -1121,7 +1230,7 @@ func _kill_enemy(idx: int) -> void:
 		ARCH_WARDEN:
 			burst_col = COL_CRIMSON
 			burst_count = 16
-			_set_banner("WARDEN BOSS DESTROYED! +%d COINS" % int(round(earned_coins)), 2.5)
+			_set_banner("★ +%d" % int(round(earned_coins)), 2.2)
 		ARCH_PROTECTOR:
 			burst_col = COL_EMERALD
 			burst_count = 10
@@ -1142,7 +1251,7 @@ func _damage_core(raw_dmg: float) -> void:
 	if core_hp <= 0.0:
 		core_hp = 0.0
 		game_over = true
-		_set_banner("AEGIS CORE BREACHED AT WAVE %d" % wave, 4.0)
+		_set_banner("W%d" % wave, 3.0)
 		_push_audio(SFX_GAME_OVER)
 		save_persistent()
 
@@ -1412,13 +1521,13 @@ func apply_offline_report(report: Dictionary, should_save: bool = true) -> void:
 		core_hp = clampf(float(report["end_hp"]), 1.0, stat_max_hp)
 		game_over = false
 		_setup_wave(end_w)
-		_set_banner("OFFLINE REPORT: +%d WAVES  +%d COINS" % [int(report["waves_cleared"]), int(report["coins_earned"])], 3.0)
+		_set_banner("★ +%d" % int(report["coins_earned"]), 2.6)
 	else:
 		clear_pools()
 		wave = end_w
 		core_hp = 0.0
 		game_over = true
-		_set_banner("OFFLINE RUN ENDED AT WAVE %d" % end_w, 3.0)
+		_set_banner("W%d" % end_w, 2.6)
 	if should_save:
 		save_persistent()
 

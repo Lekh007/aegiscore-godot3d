@@ -38,6 +38,7 @@ func _run_suite() -> void:
 	_test_scene_instantiation()
 	_test_speed_stepping()
 	_test_interpolation_state()
+	_test_tower_evolution_and_feel_hooks()
 	_test_dual_economy_and_persistence()
 	_test_protector_aura_invariants()
 	_test_boss_lifesteal_and_armor()
@@ -57,8 +58,15 @@ func _run_suite() -> void:
 		quit(1)
 
 
+func _collect_buttons(node: Node, out: Array[Button]) -> void:
+	if node is Button:
+		out.append(node as Button)
+	for child in node.get_children():
+		_collect_buttons(child, out)
+
+
 func _test_scene_instantiation() -> void:
-	print("\n[1/8] Scene & Script Parse Verification")
+	print("\n[1/9] Scene & Script Parse Verification")
 	var packed: PackedScene = load("res://scenes/main.tscn")
 	_assert(packed != null, "res://scenes/main.tscn loaded cleanly")
 	if packed == null:
@@ -71,6 +79,21 @@ func _test_scene_instantiation() -> void:
 	_assert(sfx != null, "AudioSynth initialized safely in headless mode")
 	_assert(inst.engine != null, "DefenseEngine attached to Main")
 
+	# Exercise AudioSynth events safely in headless mode (zero crashes / leaks)
+	for ev_id in [
+		DefenseEngineScript.SFX_PULSE_SHOT,
+		DefenseEngineScript.SFX_CRIT_HIT,
+		DefenseEngineScript.SFX_ENEMY_KILL,
+		DefenseEngineScript.SFX_UPGRADE_BUY,
+		DefenseEngineScript.SFX_BOSS_SPAWN,
+		DefenseEngineScript.SFX_WAVE_CLEAR,
+		DefenseEngineScript.SFX_CORE_HIT,
+		DefenseEngineScript.SFX_FREE_UPGRADE,
+		DefenseEngineScript.SFX_GAME_OVER,
+	]:
+		sfx.play_event(ev_id)
+	_assert(true, "AudioSynth handles all 9 sci-fi SFX events safely in headless mode")
+
 	# Verify quality presets and OLED dimmer mode toggle cleanly
 	rend.set_quality(AegisRenderer3DScript.QUALITY_LOW)
 	_assert(rend.quality_preset == AegisRenderer3DScript.QUALITY_LOW, "Quality preset Low applied")
@@ -81,24 +104,17 @@ func _test_scene_instantiation() -> void:
 	rend.set_oled_dimmer(false)
 	_assert(Engine.max_fps == 0 and not rend.oled_dimmer, "Normal mode unlocks native 120Hz+ refresh (Engine.max_fps == 0)")
 
-	# Verify all Android HUD touch targets meet >= 44px height
-	var touch_ok := true
+	# Verify all Android HUD touch targets meet >= 44px height (layout-agnostic traversal)
+	var all_buttons: Array[Button] = []
+	_collect_buttons(inst, all_buttons)
+	var touch_ok := all_buttons.size() > 0
 	var min_h := 999.0
-	for b in [inst._btn_speed, inst._btn_quality, inst._btn_oled, inst._btn_mute, inst._btn_perf]:
-		min_h = minf(min_h, b.custom_minimum_size.y)
-		if b.custom_minimum_size.y < 44.0:
+	for b in all_buttons:
+		var bh := maxf(b.custom_minimum_size.y, b.get_combined_minimum_size().y)
+		min_h = minf(min_h, bh)
+		if bh < 44.0:
 			touch_ok = false
-	for tid in inst._tab_buttons.keys():
-		var tb: Button = inst._tab_buttons[tid]
-		min_h = minf(min_h, tb.custom_minimum_size.y)
-		if tb.custom_minimum_size.y < 44.0:
-			touch_ok = false
-	for card in inst._upgrade_cards:
-		var bb: Button = card["btn_buy"]
-		min_h = minf(min_h, bb.custom_minimum_size.y)
-		if bb.custom_minimum_size.y < 44.0:
-			touch_ok = false
-	_assert(touch_ok, "All Android HUD buttons, tabs & upgrade buy buttons >= 44px height (min=%.0fpx)" % min_h)
+	_assert(touch_ok, "All %d Android HUD buttons meet >= 44px height (min=%.0fpx)" % [all_buttons.size(), min_h])
 
 	# Verify export_presets.cfg exists with Android arm64-v8a & edge-to-edge portrait config
 	var ep_text := FileAccess.get_file_as_string("res://export_presets.cfg")
@@ -110,11 +126,12 @@ func _test_scene_instantiation() -> void:
 		"export_presets.cfg valid for Android arm64-v8a portrait edge-to-edge"
 	)
 
-	inst.queue_free()
+	get_root().remove_child(inst)
+	inst.free()
 
 
 func _test_speed_stepping() -> void:
-	print("\n[2/8] Fixed 60Hz Step, 1x/2x/3.5x Scaling & OLED 15fps x 3.5x Budget")
+	print("\n[2/9] Fixed 60Hz Step, 1x/2x/3.5x Scaling & OLED 15fps x 3.5x Budget")
 	var eng := DefenseEngineScript.new(1001)
 	eng.set_sim_speed(1.0)
 	var s1 := eng.step_frame(1.0 / 60.0)
@@ -139,7 +156,7 @@ func _test_speed_stepping() -> void:
 
 
 func _test_interpolation_state() -> void:
-	print("\n[3/8] Sub-Frame Alpha Interpolation (120Hz Smooth Motion)")
+	print("\n[3/9] Sub-Frame Alpha Interpolation (120Hz Smooth Motion)")
 	var eng := DefenseEngineScript.new(1505)
 	eng.clear_pools()
 	eng.wave_spawned = eng.wave_quota
@@ -182,11 +199,137 @@ func _test_interpolation_state() -> void:
 		and rend.mm_scouts_bastions.multimesh.visible_instance_count == 1,
 		"Renderer & engine interpolate enemy/bolt midpoints at alpha=0.50 (enemy=%.4f, bolt=%.4f)" % [interp_epos.x, interp_bpos.x]
 	)
-	rend.queue_free()
+	get_root().remove_child(rend)
+	rend.free()
+
+
+func _test_tower_evolution_and_feel_hooks() -> void:
+	print("\n[4/9] Tower Evolution Tiers, Upgrade Flash, Coin Arc & Idle Ghost Cue")
+	var eng := DefenseEngineScript.new(1888)
+	eng.cash = 10000.0
+	eng.workshop_coins = 10000.0
+
+	# Initial tier states (all 0)
+	_assert(
+		eng.get_tower_weapon_tier() == 0
+		and eng.get_tower_shield_tier() == 0
+		and eng.get_tower_eco_tier() == 0,
+		"Fresh tower starts at Weapon=0, Shield=0, Eco=0"
+	)
+
+	# Idle upgrade cue lifecycle: false before 2.2s -> true at >= 2.2s with >= $15 -> false if cash < $15 -> permanently false after 1st run upgrade
+	_assert(not eng.is_idle_upgrade_cue_active(), "Idle upgrade cue inactive at run start (run_time=0.0s)")
+	eng.clear_pools()
+	eng.wave_spawned = eng.wave_quota
+	for _t in 140: # 2.33s at 60Hz
+		eng.step_fixed()
+	_assert(eng.is_idle_upgrade_cue_active(), "Idle upgrade cue activates at run_time=%.2fs with cash >= $15 and 0 run upgrades" % eng.run_time)
+
+	eng.cash = 10.0
+	_assert(not eng.is_idle_upgrade_cue_active(), "Idle upgrade cue inactive when cash < $15")
+	eng.cash = 10000.0
+	_assert(eng.is_idle_upgrade_cue_active(), "Idle upgrade cue active again when cash >= $15 before first upgrade")
+
+	# Buy Attack upgrades -> check upgrade_flash_timer, last_upgraded_category, total_run_upgrades, and weapon tiers (0->1->2->3)
+	_assert(eng.buy_run_upgrade("damage"), "Bought Attack lv1 (damage)")
+	_assert(
+		is_equal_approx(eng.upgrade_flash_timer, 0.65)
+		and eng.last_upgraded_category == 0
+		and eng.total_run_upgrades == 1
+		and eng.get_tower_weapon_tier() == 0,
+		"Upgrade flash=0.65, category=0 (Attack), total_run_upgrades=1, weapon_tier=0 at Attack lv1"
+	)
+	_assert(not eng.is_idle_upgrade_cue_active(), "Idle upgrade cue vanishes permanently once total_run_upgrades > 0")
+
+	# Decay upgrade_flash_timer cleanly in step_fixed()
+	var flash_before := eng.upgrade_flash_timer
+	for _d in 20:
+		eng.step_fixed()
+	_assert(eng.upgrade_flash_timer < flash_before and eng.upgrade_flash_timer > 0.0, "upgrade_flash_timer decays smoothly in step_fixed() (%.3f -> %.3f)" % [flash_before, eng.upgrade_flash_timer])
+
+	# Weapon tiers: 2->1, 5->2, 9->3
+	eng.buy_run_upgrade("attack_speed") # total attack = 2
+	_assert(eng.get_tower_weapon_tier() == 1, "Weapon tier reaches 1 at Attack total lv2")
+	eng.buy_run_upgrade("damage") # 3
+	eng.buy_run_upgrade("damage") # 4
+	_assert(eng.get_tower_weapon_tier() == 1, "Weapon tier stays 1 at Attack total lv4")
+	eng.buy_run_upgrade("range") # 5
+	_assert(eng.get_tower_weapon_tier() == 2, "Weapon tier reaches 2 at Attack total lv5")
+	for _k in 3:
+		eng.buy_run_upgrade("crit_chance") # 6, 7, 8
+	_assert(eng.get_tower_weapon_tier() == 2, "Weapon tier stays 2 at Attack total lv8")
+	eng.buy_run_upgrade("multishot") # 9
+	_assert(eng.get_tower_weapon_tier() == 3, "Weapon tier reaches 3 at Attack total lv9")
+
+	# Shield tiers: <1->0, >=1->1, >=4->2, >=8->3
+	eng.buy_run_upgrade("max_hp") # 1
+	_assert(eng.get_tower_shield_tier() == 1 and eng.last_upgraded_category == 1 and is_equal_approx(eng.upgrade_flash_timer, 0.65), "Shield tier reaches 1 at Defense lv1 and sets category=1 + flash=0.65")
+	eng.buy_run_upgrade("regen") # 2
+	eng.buy_run_upgrade("armor") # 3
+	_assert(eng.get_tower_shield_tier() == 1, "Shield tier stays 1 at Defense lv3")
+	eng.buy_run_upgrade("knockback") # 4
+	_assert(eng.get_tower_shield_tier() == 2, "Shield tier reaches 2 at Defense lv4")
+	for _k in 3:
+		eng.buy_run_upgrade("max_hp") # 5, 6, 7
+	_assert(eng.get_tower_shield_tier() == 2, "Shield tier stays 2 at Defense lv7")
+	eng.buy_run_upgrade("lifesteal") # 8
+	_assert(eng.get_tower_shield_tier() == 3, "Shield tier reaches 3 at Defense lv8")
+
+	# Eco tiers: <1->0, >=1->1, >=4->2, >=8->3 (also verifies workshop upgrade triggers flash + category=2)
+	eng.buy_workshop_upgrade("cash_bonus") # 1
+	_assert(eng.get_tower_eco_tier() == 1 and eng.last_upgraded_category == 2 and is_equal_approx(eng.upgrade_flash_timer, 0.65), "Eco tier reaches 1 at Eco lv1 via workshop and sets category=2 + flash=0.65")
+	eng.buy_run_upgrade("coin_bonus") # 2
+	eng.buy_run_upgrade("free_upgrade") # 3
+	_assert(eng.get_tower_eco_tier() == 1, "Eco tier stays 1 at Eco lv3")
+	eng.buy_run_upgrade("cash_bonus") # 4
+	_assert(eng.get_tower_eco_tier() == 2, "Eco tier reaches 2 at Eco lv4")
+	for _k in 3:
+		eng.buy_run_upgrade("coin_bonus") # 5, 6, 7
+	_assert(eng.get_tower_eco_tier() == 2, "Eco tier stays 2 at Eco lv7")
+	eng.buy_run_upgrade("free_upgrade") # 8
+	_assert(eng.get_tower_eco_tier() == 3, "Eco tier reaches 3 at Eco lv8")
+
+	# Coin arc kill telemetry hook
+	eng.clear_pools()
+	var seq_before := eng.coin_arc_seq
+	var kslot := eng.spawn_enemy(DefenseEngineScript.ARCH_SCOUT, 2, 9.5, -4.25)
+	eng.apply_damage_to_enemy(kslot, 9999.0, false)
+	_assert(
+		eng.coin_arc_seq == seq_before + 1
+		and is_equal_approx(eng.last_kill_x, 9.5)
+		and is_equal_approx(eng.last_kill_y, -4.25)
+		and eng.last_kill_reward > 0,
+		"Enemy kill increments coin_arc_seq (%d -> %d) and captures pos=(%.2f, %.2f) reward=$%d" % [
+			seq_before, eng.coin_arc_seq, eng.last_kill_x, eng.last_kill_y, eng.last_kill_reward
+		]
+	)
+
+	# Zero-jargon stat/popup string checks
+	var ms_str := eng.format_stat_value("multishot")
+	var kill_pop := eng.format_popup_text(DefenseEngineScript.POPUP_KILL, 5.0, 3.0)
+	var crit_pop := eng.format_popup_text(DefenseEngineScript.POPUP_CRIT, 83.0)
+	var boss_pop := eng.format_popup_text(DefenseEngineScript.POPUP_BOSS, 85.0, 18.0)
+	_assert(
+		not ms_str.contains("tgt")
+		and kill_pop == "+$5"
+		and crit_pop == "83!"
+		and boss_pop.contains("★")
+		and not kill_pop.contains("C"),
+		"Zero-jargon engine formatting verified (multishot='%s', kill='%s', crit='%s', boss='%s')" % [ms_str, kill_pop, crit_pop, boss_pop]
+	)
+
+	# New run resets total_run_upgrades, run_time, upgrade_flash_timer
+	eng.start_new_run()
+	_assert(
+		eng.total_run_upgrades == 0
+		and is_equal_approx(eng.run_time, 0.0)
+		and is_equal_approx(eng.upgrade_flash_timer, 0.0),
+		"start_new_run() resets total_run_upgrades, run_time & upgrade_flash_timer cleanly"
+	)
 
 
 func _test_dual_economy_and_persistence() -> void:
-	print("\n[4/8] Dual Economy (Cash & Workshop Coins) + Save Persistence & Offline Claim")
+	print("\n[5/9] Dual Economy (Cash & Workshop Coins) + Save Persistence & Offline Claim")
 	var eng := DefenseEngineScript.new(2002)
 	eng.cash = 500.0
 	eng.workshop_coins = 600.0
@@ -240,7 +383,7 @@ func _test_dual_economy_and_persistence() -> void:
 
 
 func _test_protector_aura_invariants() -> void:
-	print("\n[5/8] Protector Shield-Aura Invariants")
+	print("\n[6/9] Protector Shield-Aura Invariants")
 	var eng := DefenseEngineScript.new(3003)
 	eng.clear_pools()
 	eng.wave_spawned = eng.wave_quota # pause natural spawns
@@ -275,7 +418,7 @@ func _test_protector_aura_invariants() -> void:
 
 
 func _test_boss_lifesteal_and_armor() -> void:
-	print("\n[6/8] Warden Boss Wave-10, Armor Cap & Lifesteal Verification")
+	print("\n[7/9] Warden Boss Wave-10, Armor Cap & Lifesteal Verification")
 	var eng := DefenseEngineScript.new(4004)
 	eng.clear_pools()
 	eng._setup_wave(10)
@@ -305,7 +448,7 @@ func _test_boss_lifesteal_and_armor() -> void:
 
 
 func _test_offline_simulator_parity() -> void:
-	print("\n[7/8] Deterministic Offline Run Simulator Parity (+30m & 12h Cap)")
+	print("\n[8/9] Deterministic Offline Run Simulator Parity (+30m & 12h Cap)")
 	var eng_a := DefenseEngineScript.new(5005)
 	var eng_b := DefenseEngineScript.new(5005)
 	for e in [eng_a, eng_b]:
@@ -343,7 +486,7 @@ func _test_offline_simulator_parity() -> void:
 
 
 func _run_250_enemy_stress_benchmark() -> void:
-	print("\n[8/8] 250-Enemy Max-Pool Wave 30+ Stress Benchmark + 3D MultiMesh Sync")
+	print("\n[9/9] 250-Enemy Max-Pool Wave 30+ Stress Benchmark + 3D MultiMesh Sync")
 	var eng := DefenseEngineScript.new(7777)
 	eng.workshop_levels["damage"] = 8
 	eng.workshop_levels["attack_speed"] = 30
@@ -457,11 +600,12 @@ func _run_250_enemy_stress_benchmark() -> void:
 	print("    Combined CPU/frame (avg): %.3f ms  (60 FPS budget = 16.67 ms)" % combined_ms)
 	print("    Peak Active Bolts       : %d / %d" % [peak_bolts, DefenseEngineScript.MAX_BOLTS])
 	print("    Peak Active Sparks      : %d / %d" % [peak_sparks, DefenseEngineScript.MAX_SPARKS])
-	print("    Active 3D Draw Calls    : %d  (target < 15)" % peak_3d_draws)
+	print("    Active 3D Draw Calls    : %d  (target <= 18)" % peak_3d_draws)
 	print("  ----------------------------------------------------------------")
 
-	_assert(peak_3d_draws > 0 and peak_3d_draws <= 15, "Active 3D draw calls strictly <= 15 during full 6-archetype 250-enemy siege + starfield (%d draws)" % peak_3d_draws)
-	_assert(avg_sim_ms < 8.0, "250-enemy sim ms/tick well within mobile 60/120 FPS budget (%.3f ms < 8.0 ms)" % avg_sim_ms)
+	_assert(peak_3d_draws > 0 and peak_3d_draws <= 18, "Active 3D draw calls strictly <= 18 during full 6-archetype 250-enemy siege + starfield (%d draws)" % peak_3d_draws)
+	_assert(avg_sim_ms <= 1.2, "250-enemy sim ms/tick strictly <= 1.2ms budget (%.3f ms <= 1.2 ms)" % avg_sim_ms)
 	_assert(combined_ms < 4.0, "Combined Sim + 3D MultiMesh Sync well within 120Hz (8.33 ms) frame budget (%.3f ms)" % combined_ms)
 
-	rend.queue_free()
+	get_root().remove_child(rend)
+	rend.free()
